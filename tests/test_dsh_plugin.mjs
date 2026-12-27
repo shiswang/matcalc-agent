@@ -18,12 +18,25 @@ function isolatedConfig() {
     matcalcRoot: root,
     python,
     env: {
+      MATCALC_OUTPUTS_DIR: path.join(dir, "outputs"),
       MATCALC_SESSION_BINDINGS: path.join(dir, "session_bindings.json"),
       MATCALC_WORKFLOW_EVENTS: path.join(dir, "workflow_events.jsonl"),
       MATCALC_INBOX_CURSORS: path.join(dir, "inbox_cursors.json"),
     },
     _dir: dir,
   };
+}
+
+// 测试不再依赖真实 server/outputs 中可能已被归档/清理的历史工作流，统一在临时沙箱播种活动态。
+function seedActiveWorkflow(config, project, wfId) {
+  const dir = path.join(config.env.MATCALC_OUTPUTS_DIR, project, "workflows", wfId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
+    schema_version: 1, wf_id: wfId, project, template: "relax_dos_standard",
+    status: "running", revision: 1, created: "2026-10-01 10:00:00", params: {},
+    current: 0,
+    steps: [{ name: "relax", type: "vasp_relax", status: "waiting_submit", key_results: {}, note: "" }],
+  }), "utf8");
 }
 
 function fakeContext() {
@@ -94,6 +107,7 @@ test("bare control after an unrelated turn is not routed to an old task", async 
 test("focused continue receives only its task routing context", async () => {
   const ctx = fakeContext();
   const config = isolatedConfig();
+  seedActiveWorkflow(config, "NaCl_demo", "relax_dos_standard_1788074143");
   apply(ctx, config);
   const handler = ctx.handlers.get("agent/pre-step");
   const events = [
@@ -115,6 +129,7 @@ test("focused continue receives only its task routing context", async () => {
 test("mojibake continue is normalized before routing", async () => {
   const ctx = fakeContext();
   const config = isolatedConfig();
+  seedActiveWorkflow(config, "NaCl_demo", "relax_dos_standard_1788074143");
   apply(ctx, config);
   const handler = ctx.handlers.get("agent/pre-step");
   const events = [
