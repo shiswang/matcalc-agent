@@ -31,6 +31,7 @@ SCF_RUNGS: list[dict[str, Any]] = [
 DEFAULT_BUDGETS: dict[str, int] = {
     "max_scf_retries": 2,
     "max_ionic_resumes": 2,
+    "max_aimd_resumes": 3,
     "max_parallel_jobs": 16,
 }
 
@@ -54,6 +55,12 @@ def classify_outcar_failure(findings: list) -> str:
         return "ok"
     if codes & PROTOCOL_ERROR_CODES:
         return "protocol_violation"
+    if "AIMD_ZERO_STEPS" in codes:
+        return "aborted_or_crash"
+    if "AIMD_STEPS_INCOMPLETE" in codes and codes <= {
+        "AIMD_STEPS_INCOMPLETE", "OUTCAR_NO_NORMAL_END", "OUTCAR_SCF_NOT_CONVERGED",
+    }:
+        return "aimd_incomplete"
     if codes <= {"OUTCAR_SCF_NOT_CONVERGED"}:
         return "scf_failed"
     if codes <= {"OUTCAR_IONIC_NOT_CONVERGED"}:
@@ -222,8 +229,18 @@ def apply_gate_choice(br: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any
     br["status"] = resume
 
     if kind == "retry_exhausted" and choice == "retry_once_more":
-        axis = meta.get("axis") or ("ionic" if br.get("last_audit_class") == "ionic_not_converged" else "scf")
-        if axis == "ionic":
+        axis = meta.get("axis") or (
+            "aimd" if br.get("last_audit_class") == "aimd_incomplete"
+            else ("ionic" if br.get("last_audit_class") == "ionic_not_converged" else "scf")
+        )
+        if axis == "aimd":
+            br["extra_aimd_budget"] = int(br.get("extra_aimd_budget", 0)) + 1
+            if not br.get("last_contcar_path"):
+                br["status"] = "ready_collect"
+                br["collect_attempts"] = 0
+                br["next_collect_ts"] = 0.0
+                br["recollect_seq"] = int(br.get("recollect_seq", 0)) + 1
+        elif axis == "ionic":
             br["extra_ionic_budget"] = int(br.get("extra_ionic_budget", 0)) + 1
             if not br.get("last_contcar_path"):
                 # 缺 CONTCAR 时先尝试重新回收，绝不空自增预算
@@ -307,6 +324,8 @@ def decide_next(br: dict[str, Any], contract: ProtocolContract, budgets: dict[st
         if cls == "ok":
             if br.get("stage") == "relax" and br.get("want_static", True) and not br.get("static_child_spawned"):
                 return act("FAN_OUT_STATIC")
+            if br.get("want_dos") and not br.get("dos_child_spawned") and br.get("stage") in ("relax", "static"):
+                return act("FAN_OUT_DOS")
             return act("MARK_VERIFIED")
 
         if cls == "scf_failed":
@@ -325,6 +344,15 @@ def decide_next(br: dict[str, Any], contract: ProtocolContract, budgets: dict[st
                 return act("RESUME_IONIC", next_resume_index=used + 1)
             return act("ASK_HUMAN", gate=build_gate("retry_exhausted", bid, contract_hash, meta={
                 "resume_status": "audited", "axis": "ionic", "used": used,
+            }))
+
+        if cls == "aimd_incomplete":
+            max_r = int(budgets.get("max_aimd_resumes", 3)) + int(br.get("extra_aimd_budget", 0))
+            used = int(br.get("aimd_resumes", 0))
+            if used < max_r and br.get("last_contcar_path"):
+                return act("RESUME_AIMD", next_resume_index=used + 1)
+            return act("ASK_HUMAN", gate=build_gate("retry_exhausted", bid, contract_hash, meta={
+                "resume_status": "audited", "axis": "aimd", "used": used,
             }))
 
         if cls == "protocol_violation":

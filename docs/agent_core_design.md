@@ -324,3 +324,21 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
 3. **Windows OpenSSH base64 稳健通道 + `use_vasp6` 透传**：`SshBackend._run_remote` 对常规 bash 脚本自动 LF 归一化并以 `printf '%s' '<b64>' | base64 -d | bash -s` 经命令参数直传，保留 `ssh -n` 根除 Windows 管道 0 字节问题；顶层 `use_vasp6`（及节点 `default_use_vasp6`）透传至 `render_job_script` 与 `spec_hash`。
 4. **只读集群体检 `doctor`**：`SshBackend.doctor(node, use_vasp6=...)` / `scripts/agent_core.py doctor --node <node>` 单次只读 SSH 核查通道、远端时钟偏差、隔离名单、`VASP`/`mpirun` 可执行性、赝势库、Slurm `squeue`/`sacct`/`sinfo` 或 Torque `qstat`/可用内存，不建目录不交作业；加载 `vasp_setup`（如 Intel oneAPI `setvars.sh`）前后以 `set +u`/`set -u` 包裹防止未定义变量中断。
 5. **实机闭环验证（`hzw` Torque / VASP 5.4.4，2026-12-27）**：Torque 作业脚本补齐 `LD_LIBRARY_PATH` 与 `extra_env`（如 `I_MPI_FABRICS=shm`），策略层支持显式 `vasp_quarantined: false` 解除已修复节点隔离。`hzw` 8 原子 NaCl 静态实跑（job `4476.hzw`，8 核，`remote_cat` 拼 `Na_pv/Cl`）12.3 s 端到端闭环通过（OUTCAR 反解零错误，`energy(sigma->0)=-28.7289984 eV`，远端镜像 `tasks/.../runs/r001` 与 `latest`/`latest_verified` 软链到位），同 spec 复跑 `r002` 0.67 s 命中内容寻址缓存复用。
+
+---
+
+## 11. 计算阶段扩展与插座接线（Part B & C，2026-12-27）
+
+1. **B1 · DOS 阶段与自动派生（`stage="dos"` / `want_dos=True`）**：
+   - 支持独立 `stage="dos"` 分支，以及在 `relax`/`static` 分支设 `want_dos: true` 后自动派生 `<id>__dos` 子分支（`NSW=0, IBRION=-1, LORBIT=11, NEDOS` 默认 2000，支持独立密网格 `dos_kpoints_grid` 并进分支物理指纹，绝不污染组反应能量）；
+   - `collect_outputs` 对 `dos` 阶段同步回收 `vasprun.xml` 与 `DOSCAR`；核验通过后调用 `extract_dos_summary` 提取带隙/VBM/CBM/费米能并在 `collected/` 内生成自包含 `tdos.png` + `tdos.txt`，汇总入 `summary["dos_results"]` 与 `report.md`。
+2. **B2 · AIMD 阶段与真步数续算（`stage="aimd"`）**：
+   - 支持 NVT（Nosé-Hoover `SMASS=0, ISIF=2`）与 NPT（Langevin `MDALGO=3, ISIF=3`）、升温/淬火（`aimd_temp` / `aimd_temp_end`）、含 H 体系 `POTIM > 0.5 fs` 警告；
+   - `collect_outputs` 同步回收 `XDATCAR` 与 `OSZICAR`；`audit_outcar` 按 `OSZICAR`/`XDATCAR` 真实步数与目标步数 `aimd_steps` 审计（**绝不信任外部标记文件**，即使 OUTCAR 有正常结束行，步数不足仍判 `AIMD_STEPS_INCOMPLETE`，零步崩溃直接 `AIMD_ZERO_STEPS` 升闸门）；恒温段平均温度偏离 `> aimd_temp_tol_pct` 报 `AIMD_TEMP_DRIFT` 警告；
+   - 未跑满且有 `CONTCAR` 时按 `max_aimd_resumes` 有界触发 `RESUME_AIMD`（自动扣除前段已完成步数计算剩余 `NSW`，全部分段 `XDATCAR` 路径保留在 `aimd_xdatcar_segments` 中供 MSD/扩散系数分析）。
+3. **Part C · 插座接线、清理保护与多任务消歧**：
+   - `run_loop` 在 `human_gate`/`done_with_failures`/`error` 退出时自动在 `wake_event.json` 附带 `anomaly_packets`（每分支 ≤ 2500 字有界合法 JSON），并新增只读 CLI `anomaly-packet` 与 `check-grounding`（覆盖组能量、方程值、DOS 带隙、AIMD 步数/温度的确定性数值接地门禁）；
+   - `housekeep.plan_cleanup` 增加 `reused_from` / `outcar_path` 传递引用扫描：任何被保留批次缓存复用的历史来源批次均自动升级为受保护 `kept`，防止清理破坏缓存复用链；
+   - `Engine` 全部读/写入口与 CLI 各命令支持可选 `task_id` / `--task` 参数（`run --spec` 自动透传 `st["task_id"]`），确保同项目多任务各自顺序分配 `r001` 时无歧义定位。
+4. **实机闭环验证（`hzw` NaCl DOS + 接地校验 + 缓存清理保护，2026-12-27）**：
+   - 8 原子 NaCl `stage="dos"` 在 `hzw`（Torque / VASP 5.4.4 / 8 核）21.7 s 一次闭环通过：回收真实 `vasprun.xml` + `DOSCAR`，实测直接带隙 **5.1068 eV**（VBM `-0.7316 eV`，CBM `4.3752 eV`，E_F `-0.72447 eV`），自动生成 `tdos.png` 与 `tdos.txt`；`check-grounding --task nacl_dos_smoke --run r001` 通过真实数字并拦截编造带隙；`cleanup --keep-last 1` 自动保护被 `r002` 缓存复用的 `r001`。

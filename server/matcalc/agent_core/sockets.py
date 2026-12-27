@@ -143,22 +143,36 @@ def _fallback_prose(summary: dict[str, Any]) -> str:
     return " ".join(parts) or "当前尚无可汇总结算值。"
 
 
-def draft_summary_prose(summary: dict[str, Any], llm_fn: Optional[LLMFn] = None) -> dict[str, Any]:
-    """LLM 生成文字总结 + 确定性数值接地门禁；任一数字对不上则整段弃用模型稿。"""
-    fallback = _fallback_prose(summary)
-    verified_numbers: set[float] = set()
+def collect_verified_numbers(summary: dict[str, Any]) -> list[float]:
+    """提取 summary 中所有已核验数值（组/方程能量、逐分支能量、DOS 带隙/费米能、AIMD 步数/温度）。"""
+    verified: set[float] = set()
     for g in (summary.get("groups") or {}).values():
         for key in ("value_eV", "min_peer_gap_eV"):
             if g.get(key) is not None:
-                verified_numbers.add(float(g[key]))
+                verified.add(float(g[key]))
         for r in (g.get("rows") or []):
             for key in ("energy_eV", "toten_eV", "sigma0_eV", "relax_static_mag_shift_uB", "relax_static_dE_eV"):
                 if r.get(key) is not None:
-                    verified_numbers.add(float(r[key]))
+                    verified.add(float(r[key]))
     for r in (summary.get("rows") or []):
         for key in ("energy_eV", "toten_eV", "sigma0_eV"):
             if r.get(key) is not None:
-                verified_numbers.add(float(r[key]))
+                verified.add(float(r[key]))
+    for dr in (summary.get("dos_results") or {}).values():
+        for key in ("energy_eV", "band_gap_eV", "cbm_eV", "vbm_eV", "efermi_eV"):
+            if dr.get(key) is not None:
+                verified.add(float(dr[key]))
+    for ar in (summary.get("aimd_results") or {}).values():
+        for key in ("completed_steps", "target_steps", "mean_temp_K", "std_temp_K", "target_temp_K", "potim_fs"):
+            if ar.get(key) is not None:
+                verified.add(float(ar[key]))
+    return sorted(verified)
+
+
+def draft_summary_prose(summary: dict[str, Any], llm_fn: Optional[LLMFn] = None) -> dict[str, Any]:
+    """LLM 生成文字总结 + 确定性数值接地门禁；任一数字对不上则整段弃用模型稿。"""
+    fallback = _fallback_prose(summary)
+    verified_numbers = collect_verified_numbers(summary)
 
     if llm_fn is None:
         return {"text": fallback, "grounded": True, "used_llm": False, "ungrounded_numbers": []}
@@ -180,7 +194,7 @@ def draft_summary_prose(summary: dict[str, Any], llm_fn: Optional[LLMFn] = None)
     except Exception:
         return {"text": fallback, "grounded": False, "used_llm": False, "ungrounded_numbers": [],
                 "error": "llm_failed_fallback"}
-    ungrounded = check_numeric_grounding(prose, sorted(verified_numbers))
+    ungrounded = check_numeric_grounding(prose, verified_numbers)
     if ungrounded:
         return {
             "text": fallback, "grounded": False, "used_llm": False,

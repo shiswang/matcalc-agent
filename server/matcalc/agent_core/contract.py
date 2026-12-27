@@ -150,15 +150,19 @@ class ProtocolContract:
         return asdict(self)
 
     def for_branch(self, branch: Optional[dict[str, Any]] = None) -> "ProtocolContract":
-        """返回该分支实际生效的契约。非参考态分支恒返回主契约本身（零偏差）；
-        参考态分支（如 O2/N2 分子参考）允许按 reference_mode='molecule' 或显式 ref_*
-        覆盖 k 点/展宽并关闭 +U，同时仍锁定 ENCUT/IVDW/POTCAR/scheme/ISPIN。
+        """返回该分支实际生效的契约。
+        - 非参考态 relax/static 分支恒返回主契约本身（零偏差）；
+        - 参考态分支（如 O2/N2 分子参考）允许按 reference_mode='molecule' 或显式 ref_*
+          覆盖 k 点/展宽并关闭 +U，同时仍锁定 ENCUT/IVDW/POTCAR/scheme/ISPIN；
+        - DOS 分支允许使用更密的 dos_kpoints_grid（独立物理指纹，不与粗网格 static 缓存撞键）。
         """
-        if not branch or not branch.get("is_reference"):
+        if not branch:
             return self
-        mode = branch.get("reference_mode")
-        has_explicit = any(branch.get(k) is not None for k in ("ref_kpoints_grid", "ref_ismear", "ref_sigma"))
-        if not mode and not has_explicit:
+        is_ref = bool(branch.get("is_reference"))
+        mode = branch.get("reference_mode") if is_ref else None
+        has_explicit_ref = is_ref and any(branch.get(k) is not None for k in ("ref_kpoints_grid", "ref_ismear", "ref_sigma"))
+        has_dos_k = (branch.get("stage") == "dos") and (branch.get("dos_kpoints_grid") is not None)
+        if not mode and not has_explicit_ref and not has_dos_k:
             return self
         d = self.to_dict()
         if mode == "molecule":
@@ -168,12 +172,14 @@ class ProtocolContract:
             d["u_map"] = {}
             d["ldau_l"] = {}
             d["u_source"] = "none"
-        if branch.get("ref_kpoints_grid") is not None:
+        if is_ref and branch.get("ref_kpoints_grid") is not None:
             d["kpoints_grid"] = [int(x) for x in branch["ref_kpoints_grid"]]
-        if branch.get("ref_ismear") is not None:
+        if is_ref and branch.get("ref_ismear") is not None:
             d["ismear"] = int(branch["ref_ismear"])
-        if branch.get("ref_sigma") is not None:
+        if is_ref and branch.get("ref_sigma") is not None:
             d["sigma"] = float(branch["ref_sigma"])
+        if has_dos_k:
+            d["kpoints_grid"] = [int(x) for x in branch["dos_kpoints_grid"]]
         return ProtocolContract.from_dict(d)
 
     def resolved_potcar(self) -> dict[str, str]:

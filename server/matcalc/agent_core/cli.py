@@ -125,19 +125,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     st = sub.add_parser("status", help="只读状态（不联网、不写盘）")
     st.add_argument("--project", required=True)
+    st.add_argument("--task", default=None, help="可选任务家 ID（同项目多任务均有 r001 时用于消歧）")
     st.add_argument("--run", required=True)
 
     pl = sub.add_parser("plan", help="只读计划预览（不联网、不写盘）")
     pl.add_argument("--project", required=True)
+    pl.add_argument("--task", default=None)
     pl.add_argument("--run", required=True)
 
     tk = sub.add_parser("tick", help="推进一轮确定性四拍（直到全部到达在跑/待人工/完成边界）")
     tk.add_argument("--project", required=True)
+    tk.add_argument("--task", default=None)
     tk.add_argument("--run", required=True)
     tk.add_argument("--simulate", action="store_true")
 
     rn = sub.add_parser("run", help="闸门唤醒循环：自动跑到完成或需要人工拍板的闸门然后退出")
     rn.add_argument("--project")
+    rn.add_argument("--task", default=None)
     rn.add_argument("--run")
     rn.add_argument("--spec", help="若给 spec 则先幂等 init 再 run")
     rn.add_argument("--poll-interval", type=float, default=60.0)
@@ -146,6 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ap = sub.add_parser("approve", help="人工批准/驳回某个闸门（绑定契约哈希）")
     ap.add_argument("--project", required=True)
+    ap.add_argument("--task", default=None)
     ap.add_argument("--run", required=True)
     ap.add_argument("--gate", required=True)
     ap.add_argument("--choice", required=True)
@@ -153,12 +158,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     ab = sub.add_parser("abort", help="终止指定分支（在跑作业同时下发调度器取消）")
     ab.add_argument("--project", required=True)
+    ab.add_argument("--task", default=None)
     ab.add_argument("--run", required=True)
     ab.add_argument("--branch", action="append", dest="branches", default=None,
                     help="可多次传入；缺省终止全部未完成分支")
 
     sy = sub.add_parser("synthesize", help="生成 summary/comparison.csv/report.md/manifest.json")
     sy.add_argument("--project", required=True)
+    sy.add_argument("--task", default=None)
     sy.add_argument("--run", required=True)
     sy.add_argument("--write-note", action="store_true", help="同时生成 Vault candidate 片段（非仿真才生效）")
 
@@ -168,6 +175,20 @@ def build_parser() -> argparse.ArgumentParser:
     dc = sub.add_parser("doctor", help="只读集群体检：检查 SSH/base64 通道、时钟偏差、VASP、赝势库与调度器")
     dc.add_argument("--node", required=True, help="clusters.json 中的节点别名，如 bkzhang / master")
     dc.add_argument("--use-vasp6", action="store_true", help="按节点 vasp6_exe/vasp6_setup 路径体检")
+
+    apkt = sub.add_parser("anomaly-packet", help="只读导出异常/挂起分支的有界 JSON 证据包（供 LLM 归因插座消费）")
+    apkt.add_argument("--project", required=True)
+    apkt.add_argument("--task", default=None)
+    apkt.add_argument("--run", required=True)
+    apkt.add_argument("--branch", action="append", dest="branches", default=None)
+    apkt.add_argument("--max-chars", type=int, default=4000)
+
+    cg = sub.add_parser("check-grounding", help="只读数值接地校验：检查待汇报文案中的每个数字是否落在已核验结果内")
+    cg.add_argument("--project", required=True)
+    cg.add_argument("--task", default=None)
+    cg.add_argument("--run", required=True)
+    cg.add_argument("--text", default=None)
+    cg.add_argument("--text-file", default=None)
 
     ts = sub.add_parser("tasks", help="只读列出项目下全部任务家概况")
     ts.add_argument("--project", required=True)
@@ -214,20 +235,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.cmd == "init":
             eng = _engine(args.simulate)
             st = eng.init_run(_load_spec(args.spec))
-            _emit({"ok": True, "project": st["project"], "run_id": st["run_id"],
+            _emit({"ok": True, "project": st["project"], "task_id": st.get("task_id"), "run_id": st["run_id"],
                    "revision": st["revision"], "contract_hash": st["contract_hash"], "status": st["status"]})
             return 0
 
         if args.cmd == "status":
-            _emit(_engine(False).status(args.project, args.run))
+            _emit(_engine(False).status(args.project, args.run, task_id=args.task))
             return 0
 
         if args.cmd == "plan":
-            _emit(_engine(False).plan(args.project, args.run))
+            _emit(_engine(False).plan(args.project, args.run, task_id=args.task))
             return 0
 
         if args.cmd == "tick":
-            r = _engine(args.simulate).tick(args.project, args.run)
+            r = _engine(args.simulate).tick(args.project, args.run, task_id=args.task)
             _emit({"ok": r["ok"], "transitions": r["transitions"], "status": r["status"]})
             return 0
 
@@ -235,29 +256,32 @@ def main(argv: Optional[list[str]] = None) -> int:
             eng = _engine(args.simulate)
             if args.spec:
                 st = eng.init_run(_load_spec(args.spec))
-                proj, rid = st["project"], st["run_id"]
+                proj, rid, tid = st["project"], st["run_id"], st.get("task_id")
             else:
-                proj, rid = args.project, args.run
+                proj, rid, tid = args.project, args.run, args.task
             if not proj or not rid:
                 _emit({"ok": False, "error": "run 需要 --spec 或 (--project 与 --run)"})
                 return 2
-            wake = eng.run_loop(proj, rid, poll_interval=args.poll_interval, max_wall_seconds=args.max_wall_seconds)
+            wake = eng.run_loop(
+                proj, rid, poll_interval=args.poll_interval,
+                max_wall_seconds=args.max_wall_seconds, task_id=tid,
+            )
             ok_reasons = ("done", "done_with_failures", "human_gate")
             _emit({"ok": wake["reason"] in ok_reasons, **wake})
             return 0 if wake["reason"] in ok_reasons else (4 if wake["reason"] == "error" else 3)
 
         if args.cmd == "abort":
-            r = _engine(False).abort_branches(args.project, args.run, args.branches)
+            r = _engine(False).abort_branches(args.project, args.run, args.branches, task_id=args.task)
             _emit(r)
             return 0 if r.get("ok") else 2
 
         if args.cmd == "approve":
-            r = _engine(False).approve(args.project, args.run, args.gate, args.choice, by=args.by)
+            r = _engine(False).approve(args.project, args.run, args.gate, args.choice, by=args.by, task_id=args.task)
             _emit(r)
             return 0 if r.get("ok") else 2
 
         if args.cmd == "synthesize":
-            s = _engine(False).synthesize(args.project, args.run, write=True, write_note=args.write_note)
+            s = _engine(False).synthesize(args.project, args.run, write=True, write_note=args.write_note, task_id=args.task)
             _emit({"ok": True, "complete": s["complete"], "groups": {
                 k: {"value_eV": g["value_eV"], "complete": g["complete"], "ranking_confidence": g["ranking_confidence"]}
                 for k, g in s["groups"].items()
@@ -272,6 +296,37 @@ def main(argv: Optional[list[str]] = None) -> int:
             res = SshBackend().doctor(args.node, use_vasp6=bool(args.use_vasp6))
             _emit(res)
             return 0 if res.get("ok") else 2
+
+        if args.cmd == "anomaly-packet":
+            pkts = _engine(False).anomaly_packets(
+                args.project, args.run, branch_ids=args.branches, max_chars=int(args.max_chars), task_id=args.task,
+            )
+            _emit({"ok": True, "project": args.project, "task_id": args.task, "run_id": args.run, "packets": pkts, "count": len(pkts)})
+            return 0
+
+        if args.cmd == "check-grounding":
+            try:
+                from .sockets import collect_verified_numbers
+                from .verify import check_numeric_grounding
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.sockets import collect_verified_numbers
+                from matcalc.agent_core.verify import check_numeric_grounding
+            if args.text is not None:
+                prose = str(args.text)
+            elif args.text_file:
+                prose = Path(args.text_file).read_text(encoding="utf-8")
+            else:
+                _emit({"ok": False, "error": "check-grounding 需要 --text 或 --text-file"})
+                return 2
+            summary = _engine(False).synthesize(args.project, args.run, write=False, task_id=args.task)
+            verified = collect_verified_numbers(summary)
+            ungrounded = check_numeric_grounding(prose, verified)
+            ok = len(ungrounded) == 0
+            _emit({
+                "ok": ok, "grounded": ok, "project": args.project, "task_id": args.task, "run_id": args.run,
+                "ungrounded_numbers": ungrounded, "verified_count": len(verified),
+            })
+            return 0 if ok else 2
 
         if args.cmd == "tasks":
             _emit(list_tasks(args.project))

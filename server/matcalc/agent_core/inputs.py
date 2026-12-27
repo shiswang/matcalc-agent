@@ -42,10 +42,12 @@ def _expand_magmom(contract: ProtocolContract, species_order: list[str],
 
 def render_incar(contract: ProtocolContract, species_order: list[str], stage: str,
                  overrides: Optional[dict[str, Any]] = None,
-                 counts: Optional[list[int]] = None) -> str:
+                 counts: Optional[list[int]] = None,
+                 stage_params: Optional[dict[str, Any]] = None) -> str:
     """由契约生成单文件 INCAR 文本；overrides 仅限白名单求解器参数且值合法。"""
-    if stage not in ("relax", "static"):
-        raise ValueError(f"stage 须为 relax 或 static，收到 {stage!r}")
+    if stage not in ("relax", "static", "dos", "aimd"):
+        raise ValueError(f"stage 须为 relax / static / dos / aimd，收到 {stage!r}")
+    sp = dict(stage_params or {})
 
     d: dict[str, Any] = {
         "SYSTEM": f"AgentCore {contract.name} {' '.join(species_order)}",
@@ -56,6 +58,39 @@ def render_incar(contract: ProtocolContract, species_order: list[str], stage: st
     }
     if stage == "relax":
         d.update({"NSW": 200, "IBRION": 2, "ISIF": 3, "EDIFFG": -0.02, "ISTART": 0, "ICHARG": 2})
+    elif stage == "dos":
+        nedos = max(100, int(sp.get("nedos") or 2000))
+        d.update({
+            "NSW": 0, "IBRION": -1, "ISIF": 2, "ISTART": 0, "ICHARG": 2,
+            "LORBIT": 11, "NEDOS": nedos,
+            "LWAVE": ".FALSE.", "LCHARG": ".FALSE.",
+        })
+        if sp.get("emin") is not None:
+            d["EMIN"] = float(sp["emin"])
+        if sp.get("emax") is not None:
+            d["EMAX"] = float(sp["emax"])
+    elif stage == "aimd":
+        nsw_rem = max(1, int(sp.get("remaining_steps") or sp.get("aimd_steps") or 1000))
+        tebeg = float(sp.get("aimd_temp") or 300.0)
+        teend = float(sp["aimd_temp_end"]) if sp.get("aimd_temp_end") is not None else tebeg
+        potim = float(sp.get("aimd_potim") or 1.0)
+        ens = str(sp.get("aimd_ensemble") or "nvt").lower()
+        d.update({
+            "IBRION": 0, "NSW": nsw_rem, "POTIM": potim,
+            "TEBEG": tebeg, "TEEND": teend,
+            "ISYM": 0, "ALGO": "Fast",
+            "ISTART": 0, "ICHARG": 2,
+            "LWAVE": ".FALSE.", "LCHARG": ".FALSE.",
+            "NBLOCK": 1, "KBLOCK": 10,
+        })
+        if ens == "npt":
+            d.update({
+                "ISIF": 3, "MDALGO": 3,
+                "LANGEVIN_GAMMA": " ".join(["10"] * max(1, len(species_order))),
+                "LANGEVIN_GAMMA_L": 10, "PMASS": 1000,
+            })
+        else:
+            d.update({"ISIF": 2, "MDALGO": 2, "SMASS": 0})
     else:
         d.update({
             "NSW": 0, "IBRION": -1, "ISIF": 2, "ISTART": 0, "ICHARG": 2,
@@ -96,10 +131,12 @@ def render_incar(contract: ProtocolContract, species_order: list[str], stage: st
 
 
 def render_kpoints(contract: ProtocolContract, poscar_text: str = "", stage: str = "relax") -> str:
-    """显式 Gamma 网格优先；否则按晶格长度与倒空间密度估算 Monkhorst-Pack 网格。"""
+    """显式 Gamma 网格优先；AIMD 缺省 Gamma 1x1x1；否则按倒空间密度估算 Monkhorst-Pack 网格。"""
     if contract.kpoints_grid:
         g = [int(x) for x in contract.kpoints_grid]
         return f"Automatic Gamma k-mesh\n0\nGamma\n{g[0]} {g[1]} {g[2]}\n0 0 0\n"
+    if stage == "aimd":
+        return "Automatic Gamma k-mesh\n0\nGamma\n1 1 1\n0 0 0\n"
     try:
         from pymatgen.io.vasp import Poscar
         lengths = Poscar.from_str(poscar_text).structure.lattice.abc

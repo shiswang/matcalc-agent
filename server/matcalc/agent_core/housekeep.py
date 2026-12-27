@@ -204,7 +204,9 @@ def plan_cleanup(project: str, task_id: Optional[str] = None, keep_last: int = 3
 
     candidates: list[dict[str, Any]] = []
     kept: list[dict[str, Any]] = []
+    row_by_key: dict[tuple[Optional[str], str], dict[str, Any]] = {}
     for r in all_runs:
+        row_by_key[(r["task_id"], r["run_id"])] = r
         gkey = f"{r['task_id'] or '__legacy__'}"
         reason = None
         if r["pinned"]:
@@ -230,6 +232,59 @@ def plan_cleanup(project: str, task_id: Optional[str] = None, keep_last: int = 3
                 "path": r["path"], "size_mb": r["size_mb"], "created_at": r["created_at"],
                 "group_values_eV": r["group_values_eV"],
             })
+
+    # 缓存引用保护：若任一保留批次通过 reused_from / outcar_path 引用了候选批次内的 OUTCAR，则自动保护该来源批次（支持传递保护）
+    def _referenced_paths_of(run_path: str) -> list[Path]:
+        refs: list[Path] = []
+        lp = Path(run_path) / "ledger.json"
+        if not lp.is_file():
+            return refs
+        try:
+            st_l = json.loads(lp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return refs
+        for b in (st_l.get("branches") or {}).values():
+            for ev_key in ("verified_evidence", "last_evidence"):
+                ev = b.get(ev_key) or {}
+                for pk in ("reused_from", "outcar_path"):
+                    pv = ev.get(pk)
+                    if pv:
+                        try:
+                            refs.append(Path(str(pv)).resolve())
+                        except OSError:
+                            pass
+        return refs
+
+    scanned_kept: set[tuple[Optional[str], str]] = set()
+    while candidates:
+        newly_promoted = False
+        for krec in list(kept):
+            kkey = (krec["task_id"], krec["run_id"])
+            if kkey in scanned_kept:
+                continue
+            scanned_kept.add(kkey)
+            krow = row_by_key.get(kkey)
+            if not krow:
+                continue
+            refs = _referenced_paths_of(krow["path"])
+            if not refs:
+                continue
+            still_cands: list[dict[str, Any]] = []
+            for c in candidates:
+                cpath = Path(c["path"]).resolve()
+                if any(cpath == rp or cpath in rp.parents for rp in refs):
+                    crow = row_by_key.get((c["task_id"], c["run_id"])) or c
+                    kept.append({
+                        "run_id": c["run_id"], "task_id": c["task_id"],
+                        "reason": f"reused_from 被保留批次 {krec['run_id']} 的缓存复用所引用",
+                        "size_mb": c["size_mb"], "status": crow.get("status", "?"),
+                    })
+                    newly_promoted = True
+                else:
+                    still_cands.append(c)
+            candidates = still_cands
+        if not newly_promoted:
+            break
 
     return {
         "ok": True, "dry_run": True, "project": project, "task_id": task_id,

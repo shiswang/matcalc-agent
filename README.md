@@ -6,7 +6,7 @@
 
 MatCalcAgent is an agent-agnostic [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for computational materials science. It exposes **63 deterministic tools** covering structure building (pymatgen / ASE), VASP input generation and validation, HPC job submission and monitoring, output parsing, property workflows (DOS, bands, EOS, Bader, optics, interfaces, NEB, XRD) and Materials Project thermodynamics. Any MCP client — Codex, Claude Code, Cursor or a custom agent — can use it.
 
-The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~22k lines of Python, a 403-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
+The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~22k lines of Python, a 412-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
 
 中文文档见下文。
 
@@ -288,7 +288,7 @@ workflow_status("<wf_id>", "NaCl_standard")
 .venv\Scripts\python.exe -m pytest tests\ -q
 ```
 
-GitHub Actions 自动跑同一套离线回归（当前实测 403 passed / 1 skipped），绿码才合入 main。
+GitHub Actions 自动跑同一套离线回归（当前实测 412 passed / 1 skipped），绿码才合入 main。
 
 ### 7. 长任务连续性与会话隔离
 

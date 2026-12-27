@@ -430,7 +430,8 @@ class SshBackend:
                 out[bid] = {"state": "GONE", "active": False, "done": True, "failed": False, "exit_code": ""}
         return out
 
-    def collect_outputs(self, node_name: str, remote_dir: str, local_collected_dir: os.PathLike | str) -> tuple[bool, str]:
+    def collect_outputs(self, node_name: str, remote_dir: str, local_collected_dir: os.PathLike | str,
+                        stage: str = "static") -> tuple[bool, str]:
         """下载到 .part 暂存目录，OUTCAR 非空后原子发布目录；已存在目标则拒绝覆盖。"""
         cfg = self.node_cfg(node_name)
         target = Path(local_collected_dir)
@@ -440,6 +441,10 @@ class SshBackend:
         staging.mkdir(parents=True, exist_ok=False)
         required = ["OUTCAR"]
         optional = ["vasp.out", "CONTCAR", "OSZICAR", "INCAR", "POSCAR", "KPOINTS"]
+        if stage == "dos":
+            optional += ["vasprun.xml", "DOSCAR"]
+        elif stage == "aimd":
+            optional += ["XDATCAR"]
         try:
             for fn in required + optional:
                 rc, msg = self._scp_download(cfg, f"{remote_dir}/{fn}", staging / fn)
@@ -877,7 +882,8 @@ class SimulatedBackend:
                 out[bid] = {"state": "COMPLETED", "active": False, "done": True, "failed": False, "exit_code": "0:0"}
         return out
 
-    def collect_outputs(self, node_name: str, remote_dir: str, local_collected_dir: os.PathLike | str) -> tuple[bool, str]:
+    def collect_outputs(self, node_name: str, remote_dir: str, local_collected_dir: os.PathLike | str,
+                        stage: str = "static") -> tuple[bool, str]:
         target = Path(local_collected_dir)
         if target.exists():
             return False, f"目标回收目录已存在: {target}"
@@ -896,9 +902,35 @@ class SimulatedBackend:
             for fn in ("INCAR", "POSCAR", "KPOINTS"):
                 if fn in rfs:
                     (staging / fn).write_bytes(rfs[fn])
-            if int(job.get("attempt", 1)) >= 1 and job["stage"] == "relax":
+            if int(job.get("attempt", 1)) >= 1 and job["stage"] in ("relax", "aimd"):
                 pos = (rfs.get("POSCAR") or b"").decode("utf-8", "replace")
                 (staging / "CONTCAR").write_text(_perturbed_contcar(pos, job["branch_id"]), encoding="utf-8")
+            if job["stage"] == "aimd" or stage == "aimd":
+                outcome = job.get("outcome") or {}
+                inc_txt = (rfs.get("INCAR") or b"").decode("utf-8", "replace")
+                inc_kv = parse_incar(inc_txt)
+                nsw_in = int(float(inc_kv.get("NSW", "10").split()[0]))
+                n_md = int(outcome.get("md_steps_done", nsw_in))
+                t_md = float(outcome.get("md_temp_K", float(inc_kv.get("TEBEG", "300"))))
+                osz_lines = [f"  {i} T=  {t_md:6.1f} E= -28.00000 F= -28.00000 E0= -28.00000 EK= 0.10" for i in range(1, n_md + 1)]
+                (staging / "OSZICAR").write_text("\n".join(osz_lines) + "\n", encoding="utf-8")
+                pos_lines = (rfs.get("POSCAR") or b"").decode("utf-8", "replace").splitlines()
+                hdr = "\n".join(pos_lines[:7]) + "\n"
+                nat = sum(int(x) for x in pos_lines[6].split()) if len(pos_lines) >= 7 else 2
+                coord_blk = "\n".join("  0.00000000  0.00000000  0.00000000" for _ in range(nat)) + "\n"
+                frames = "".join(f"Direct configuration= {i}\n{coord_blk}" for i in range(1, n_md + 1))
+                (staging / "XDATCAR").write_text(hdr + frames, encoding="utf-8")
+            if job["stage"] == "dos" or stage == "dos":
+                import json as _json
+                outcome = job.get("outcome") or {}
+                (staging / "DOSCAR").write_text("  2  2  1  0\n  1.0 1.0 1.0 1.0 0.5\n  1.0E-16\n  CAR\n  SIMULATED DOSCAR\n", encoding="utf-8")
+                dmeta = {}
+                if outcome.get("dos_gap_eV") is not None:
+                    dmeta["band_gap_eV"] = float(outcome["dos_gap_eV"])
+                if outcome.get("efermi_eV") is not None:
+                    dmeta["efermi_eV"] = float(outcome["efermi_eV"])
+                if dmeta:
+                    (staging / "dos_meta.json").write_text(_json.dumps(dmeta), encoding="utf-8")
             (staging / "download_complete.json").write_text('{"simulated": true}', encoding="utf-8")
             os.rename(staging, target)
             return True, str(target)
@@ -1023,6 +1055,9 @@ def _synth_outcar(job: dict[str, Any], rfs: dict[str, bytes],
     scf_fail = kind == "scf_fail"
     ionic_fail = kind == "ionic_fail"
     crash = kind == "crash"
+    aimd_partial = kind == "aimd_partial"
+    if job.get("stage") == "aimd":
+        lines.append("   IBRION =    0")
 
     for b in range(n_blocks):
         lines.append(f" Iteration   {b + 1}(  1)  trialset 1")
@@ -1058,6 +1093,8 @@ def _synth_outcar(job: dict[str, Any], rfs: dict[str, bytes],
 
     if crash:
         lines.append(" Segmentation fault (core dumped) -- SIMULATED CRASH")
+    elif aimd_partial:
+        lines.append(" -- SIMULATED WALLTIME INTERRUPT (NO GENERAL TIMING) --")
     else:
         lines.append(" General timing and accounting informations for this job:")
     return "\n".join(lines) + "\n"

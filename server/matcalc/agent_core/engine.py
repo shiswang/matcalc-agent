@@ -45,7 +45,7 @@ try:
         make_gate_id,
     )
     from .types import Finding
-    from .verify import audit_input_set, audit_outcar, parse_outcar
+    from .verify import audit_input_set, audit_outcar, extract_dos_summary, parse_aimd_trace, parse_outcar
 except ImportError:  # pragma: no cover
     from matcalc.agent_core.backends import SshBackend, make_job_name, remote_attempt_path
     from matcalc.agent_core.cache import CacheIndex, cache_key
@@ -71,7 +71,7 @@ except ImportError:  # pragma: no cover
         make_gate_id,
     )
     from matcalc.agent_core.types import Finding
-    from matcalc.agent_core.verify import audit_input_set, audit_outcar, parse_outcar
+    from matcalc.agent_core.verify import audit_input_set, audit_outcar, extract_dos_summary, parse_aimd_trace, parse_outcar
 
 
 ALLOWED_SPEC_TOP_KEYS = {
@@ -159,9 +159,34 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         seen_ids.add(bid)
 
         stage = str(rb.get("stage", "relax"))
-        if stage not in ("relax", "static"):
-            raise ValueError(f"分支 {bid} stage 须为 relax 或 static，收到 {stage!r}")
+        if stage not in ("relax", "static", "dos", "aimd"):
+            raise ValueError(f"分支 {bid} stage 须为 relax / static / dos / aimd，收到 {stage!r}")
         want_static = bool(rb.get("want_static", stage == "relax"))
+        want_dos = bool(rb.get("want_dos", False))
+        dos_kpts = rb.get("dos_kpoints_grid")
+        if dos_kpts is not None:
+            if not isinstance(dos_kpts, list) or len(dos_kpts) != 3 or any(int(x) <= 0 for x in dos_kpts):
+                raise ValueError(f"分支 {bid} dos_kpoints_grid 须为 3 个正整数")
+            dos_kpts = [int(x) for x in dos_kpts]
+        nedos = int(rb.get("nedos", 2000))
+        if nedos < 100 or nedos > 100000:
+            raise ValueError(f"分支 {bid} nedos 须在 100..100000，收到 {nedos}")
+        aimd_steps = int(rb["aimd_steps"]) if rb.get("aimd_steps") is not None else (1000 if stage == "aimd" else None)
+        if stage == "aimd" and (aimd_steps is None or aimd_steps < 1):
+            raise ValueError(f"分支 {bid} aimd_steps 须为正整数")
+        aimd_temp = float(rb.get("aimd_temp", 300.0)) if stage == "aimd" else None
+        if aimd_temp is not None and (not math.isfinite(aimd_temp) or aimd_temp <= 0):
+            raise ValueError(f"分支 {bid} aimd_temp 须为正数")
+        aimd_temp_end = (float(rb["aimd_temp_end"]) if rb.get("aimd_temp_end") is not None else aimd_temp) if stage == "aimd" else None
+        if aimd_temp_end is not None and (not math.isfinite(aimd_temp_end) or aimd_temp_end <= 0):
+            raise ValueError(f"分支 {bid} aimd_temp_end 须为正数")
+        aimd_potim = float(rb.get("aimd_potim", 1.0)) if stage == "aimd" else None
+        if aimd_potim is not None and (not math.isfinite(aimd_potim) or aimd_potim <= 0 or aimd_potim > 10.0):
+            raise ValueError(f"分支 {bid} aimd_potim 须在 (0, 10] fs")
+        aimd_ensemble = str(rb.get("aimd_ensemble", "nvt")).lower() if stage == "aimd" else None
+        if aimd_ensemble is not None and aimd_ensemble not in ("nvt", "npt"):
+            raise ValueError(f"分支 {bid} aimd_ensemble 须为 nvt 或 npt，收到 {aimd_ensemble!r}")
+        aimd_temp_tol_pct = float(rb.get("aimd_temp_tol_pct", 15.0)) if stage == "aimd" else None
         is_ref = bool(rb.get("is_reference", False))
         ref_mode = rb.get("reference_mode")
         ref_kpts = rb.get("ref_kpoints_grid")
@@ -193,6 +218,9 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         parsed_branches.append({
             "id": bid, "group": str(rb.get("group") or "default"),
             "stage": stage, "want_static": want_static,
+            "want_dos": want_dos, "dos_kpoints_grid": dos_kpts, "nedos": nedos,
+            "aimd_steps": aimd_steps, "aimd_temp": aimd_temp, "aimd_temp_end": aimd_temp_end,
+            "aimd_potim": aimd_potim, "aimd_ensemble": aimd_ensemble, "aimd_temp_tol_pct": aimd_temp_tol_pct,
             "coeff": float(rb.get("coeff", 1.0)),
             "is_reference": is_ref,
             "reference_mode": ref_mode,
@@ -224,6 +252,12 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
                 errors.append({**f.to_dict(), "branch_id": nb["id"]})
             elif f.severity == "warn":
                 warnings.append({**f.to_dict(), "branch_id": nb["id"]})
+        if nb["stage"] == "aimd" and "H" in nb["species_order"] and (nb.get("aimd_potim") or 1.0) > 0.5:
+            warnings.append({
+                "severity": "warn", "code": "AIMD_H_POTIM_TOO_LARGE",
+                "message": f"含 H 体系 AIMD 建议 POTIM<=0.5 fs，当前为 {nb.get('aimd_potim')} fs",
+                "detail": {"potim": nb.get("aimd_potim")}, "branch_id": nb["id"],
+            })
         norm_branches.append(nb)
 
     if all_species:
@@ -289,8 +323,9 @@ def _branch_sig(b: dict[str, Any]) -> tuple:
     """用于判断一次动作是否带来真实状态推进的签名（计数抖动不算推进）。"""
     return (
         b.get("status"), int(b.get("attempt", 0)), b.get("job_id"),
-        b.get("gate_id"), b.get("static_child_id"),
+        b.get("gate_id"), b.get("static_child_id"), b.get("dos_child_id"),
         int(b.get("scf_retries", 0)), int(b.get("ionic_resumes", 0)),
+        int(b.get("aimd_resumes", 0)), int(b.get("aimd_completed_steps", 0)),
     )
 
 
@@ -344,10 +379,13 @@ class Engine:
         for nb in norm_branches:
             b_map[nb["id"]] = {
                 **nb, "overrides": {}, "attempt": 0, "status": "planned",
-                "static_child_id": None, "static_child_spawned": False, "parent_id": None,
-                "energy_for_group": not (nb["stage"] == "relax" and nb["want_static"]),
-                "scf_retries": 0, "ionic_resumes": 0,
-                "extra_scf_budget": 0, "extra_ionic_budget": 0,
+                "static_child_id": None, "static_child_spawned": False,
+                "dos_child_id": None, "dos_child_spawned": False, "dos_root_id": nb["id"],
+                "parent_id": None,
+                "energy_for_group": not ((nb["stage"] == "relax" and nb["want_static"]) or nb["stage"] in ("dos", "aimd")),
+                "scf_retries": 0, "ionic_resumes": 0, "aimd_resumes": 0,
+                "extra_scf_budget": 0, "extra_ionic_budget": 0, "extra_aimd_budget": 0,
+                "aimd_completed_steps": 0, "aimd_xdatcar_segments": [],
                 "gate_seq": 0, "collect_attempts": 0, "recollect_seq": 0,
             }
             b_order.append(nb["id"])
@@ -400,8 +438,8 @@ class Engine:
         except Exception:  # noqa: BLE001
             pass
 
-    def status(self, project: str, run_id: str) -> dict[str, Any]:
-        led = RunLedger(project, run_id)
+    def status(self, project: str, run_id: str, task_id: Optional[str] = None) -> dict[str, Any]:
+        led = RunLedger(project, run_id, task_id=task_id)
         if not led.exists():
             return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
         st = led.load()
@@ -427,14 +465,14 @@ class Engine:
         ]
         terminal = all(b.get("status") in ("verified", "reused", "failed_terminal") for b in st["branches"].values())
         return {
-            "ok": True, "project": project, "run_id": run_id, "status": st.get("status"),
+            "ok": True, "project": project, "task_id": st.get("task_id"), "run_id": run_id, "status": st.get("status"),
             "simulated": st.get("simulated"), "contract_hash": st.get("contract_hash"),
             "revision": st.get("revision"), "branch_counts": counts, "branches": b_rows,
             "open_gates": open_gates, "is_terminal": terminal,
         }
 
-    def plan(self, project: str, run_id: str) -> dict[str, Any]:
-        led = RunLedger(project, run_id)
+    def plan(self, project: str, run_id: str, task_id: Optional[str] = None) -> dict[str, Any]:
+        led = RunLedger(project, run_id, task_id=task_id)
         if not led.exists():
             return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
         st = led.load()
@@ -453,8 +491,9 @@ class Engine:
 
     # ─────────────────── 四拍执行 ───────────────────
 
-    def tick(self, project: str, run_id: str, max_transitions: int = 300) -> dict[str, Any]:
-        led = RunLedger(project, run_id)
+    def tick(self, project: str, run_id: str, max_transitions: int = 300,
+             task_id: Optional[str] = None) -> dict[str, Any]:
+        led = RunLedger(project, run_id, task_id=task_id)
         try:
             with led.advance_lock(timeout=0.0):
                 return self._tick_locked(led, max_transitions=max_transitions)
@@ -700,8 +739,35 @@ class Engine:
             self._prepare_draft(led, bid, contract, node_cfg, poscar_text=canon, keep_status="inputs_ready")
             return True
 
+        if action == "RESUME_AIMD":
+            st = led.load()
+            b = st["branches"][bid]
+            contcar_p = Path(b["last_contcar_path"])
+            canon, pos_sha, _, _ = _canonical_poscar_and_meta(poscar_text=contcar_p.read_text(encoding="utf-8", errors="replace"))
+            last_aimd = (b.get("last_evidence") or {}).get("aimd") or {}
+            seg_steps = int(last_aimd.get("steps_done") or 0)
+            seg_xdat = last_aimd.get("xdatcar_path")
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                if bb.get("status") != "audited":
+                    raise _Rollback(False)
+                s["structures"][pos_sha] = canon
+                bb["input_poscar_sha256"] = pos_sha
+                bb["aimd_resumes"] = int(bb.get("aimd_resumes", 0)) + 1
+                bb["aimd_completed_steps"] = int(bb.get("aimd_completed_steps", 0)) + seg_steps
+                segs = list(bb.get("aimd_xdatcar_segments") or [])
+                if seg_xdat and seg_xdat not in segs:
+                    segs.append(seg_xdat)
+                bb["aimd_xdatcar_segments"] = segs
+                bb["resumed_from_contcar"] = True
+            self._prepare_draft(led, bid, contract, node_cfg, poscar_text=canon, keep_status="inputs_ready")
+            return True
+
         if action == "FAN_OUT_STATIC":
             return self._spawn_static_child(led, bid)
+
+        if action == "FAN_OUT_DOS":
+            return self._spawn_dos_child(led, bid)
 
         if action == "MARK_VERIFIED":
             with led.edit() as s:
@@ -784,8 +850,21 @@ class Engine:
         b_contract = contract.for_branch(b)
         target_dir.mkdir(parents=True, exist_ok=False)
         (target_dir / "POSCAR").write_text(pos_text, encoding="utf-8", newline="\n")
+        stage_params: dict[str, Any] = {"nedos": b.get("nedos", 2000)}
+        if b.get("stage") == "aimd":
+            target_s = int(b.get("aimd_steps") or 1000)
+            done_s = int(b.get("aimd_completed_steps") or 0)
+            stage_params.update({
+                "aimd_steps": target_s,
+                "remaining_steps": max(1, target_s - done_s),
+                "aimd_temp": b.get("aimd_temp", 300.0),
+                "aimd_temp_end": b.get("aimd_temp_end"),
+                "aimd_potim": b.get("aimd_potim", 1.0),
+                "aimd_ensemble": b.get("aimd_ensemble", "nvt"),
+            })
         incar_text = render_incar(b_contract, b["species_order"], b["stage"],
-                                  overrides=b.get("overrides") or {}, counts=b.get("counts"))
+                                  overrides=b.get("overrides") or {}, counts=b.get("counts"),
+                                  stage_params=stage_params)
         (target_dir / "INCAR").write_text(incar_text, encoding="utf-8", newline="\n")
         (target_dir / "KPOINTS").write_text(render_kpoints(b_contract, pos_text, b["stage"]), encoding="utf-8", newline="\n")
 
@@ -1001,17 +1080,28 @@ class Engine:
 
     def _audit_text_for_branch(self, text: str, vasp_out_text: str, b: dict[str, Any],
                                contract: ProtocolContract, node_cfg: dict[str, Any],
-                               st: dict[str, Any], check_cores: bool = True) -> tuple[str, dict[str, Any], list[Finding]]:
+                               st: dict[str, Any], check_cores: bool = True,
+                               oszicar_text: str = "", xdatcar_text: str = "") -> tuple[str, dict[str, Any], list[Finding]]:
         b_contract = contract.for_branch(b)
         expected_cores = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64))) if check_cores else None
+        aimd_spec = None
+        if b.get("stage") == "aimd":
+            aimd_spec = {
+                "target_steps": int(b.get("aimd_steps") or 1000),
+                "prior_steps": int(b.get("aimd_completed_steps") or 0),
+                "target_temp": float(b.get("aimd_temp") or 300.0),
+                "temp_end": float(b["aimd_temp_end"]) if b.get("aimd_temp_end") is not None else float(b.get("aimd_temp") or 300.0),
+                "temp_tol_pct": float(b.get("aimd_temp_tol_pct") or 15.0),
+            }
         findings = audit_outcar(text, b_contract, b["species_order"], b["stage"],
                                 expected_nkpts=b.get("expected_nkpts"), expected_cores=expected_cores,
-                                vasp_out_text=vasp_out_text)
+                                vasp_out_text=vasp_out_text, oszicar_text=oszicar_text,
+                                xdatcar_text=xdatcar_text, aimd_spec=aimd_spec)
         cls = classify_outcar_failure(findings)
         d = parse_outcar(text, species_order=b["species_order"], vasp_out_text=vasp_out_text)
         energy = d["sigma0_ev"] if d["sigma0_ev"] is not None else d["toten_ev"]
         energy_source = "sigma0" if d["sigma0_ev"] is not None else "toten_fallback"
-        ev = {
+        ev: dict[str, Any] = {
             "energy_ev": energy, "energy_source": energy_source,
             "toten_ev": d["toten_ev"], "sigma0_ev": d["sigma0_ev"],
             "tot_mag": d.get("tot_mag"), "ionic_steps": d.get("ionic_steps"),
@@ -1025,6 +1115,18 @@ class Engine:
             "simulated": bool(getattr(self.backend, "is_simulated", False)),
             "ts": time.time(),
         }
+        if b.get("stage") == "aimd":
+            tr = parse_aimd_trace(text, oszicar_text=oszicar_text, xdatcar_text=xdatcar_text)
+            prior_s = int(b.get("aimd_completed_steps") or 0)
+            ev["aimd"] = {
+                **tr,
+                "prior_steps": prior_s,
+                "total_steps": prior_s + tr["steps_done"],
+                "target_steps": int(b.get("aimd_steps") or 1000),
+                "target_temp_K": float(b.get("aimd_temp") or 300.0),
+                "ensemble": b.get("aimd_ensemble", "nvt"),
+                "potim_fs": float(b.get("aimd_potim") or 1.0),
+            }
         return cls, ev, findings
 
     def _collect_and_audit(self, led: RunLedger, bid: str,
@@ -1037,7 +1139,10 @@ class Engine:
         collected = attempt_dir / ("collected" if recollect_seq == 0 else f"collected_r{recollect_seq}")
 
         if not collected.is_dir():
-            ok, msg = self.backend.collect_outputs(st["node"], b["remote_dir"], collected)
+            try:
+                ok, msg = self.backend.collect_outputs(st["node"], b["remote_dir"], collected, stage=b["stage"])
+            except TypeError:
+                ok, msg = self.backend.collect_outputs(st["node"], b["remote_dir"], collected)
             if not ok:
                 with led.edit() as s:
                     bb = s["branches"][bid]
@@ -1053,9 +1158,21 @@ class Engine:
         text = outcar_p.read_text(encoding="utf-8", errors="replace")
         vout_p = collected / "vasp.out"
         vout = vout_p.read_text(encoding="utf-8", errors="replace") if vout_p.is_file() else ""
-        cls, ev, findings = self._audit_text_for_branch(text, vout, b, contract, node_cfg, st, check_cores=True)
+        osz_p = collected / "OSZICAR"
+        osz_txt = osz_p.read_text(encoding="utf-8", errors="replace") if (b.get("stage") == "aimd" and osz_p.is_file()) else ""
+        xdat_p = collected / "XDATCAR"
+        xdat_txt = xdat_p.read_text(encoding="utf-8", errors="replace") if (b.get("stage") == "aimd" and xdat_p.is_file()) else ""
+        cls, ev, findings = self._audit_text_for_branch(
+            text, vout, b, contract, node_cfg, st, check_cores=True,
+            oszicar_text=osz_txt, xdatcar_text=xdat_txt,
+        )
         ev["outcar_path"] = str(outcar_p.resolve())
         ev["outcar_sha256"] = _sha256_file(outcar_p)
+        if b.get("stage") == "dos" and cls == "ok":
+            ev["dos"] = extract_dos_summary(collected, plot_out_dir=collected)
+        if b.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict):
+            ev["aimd"]["xdatcar_path"] = (str(xdat_p.resolve()) if xdat_p.is_file() else None)
+            ev["aimd"]["oszicar_path"] = (str(osz_p.resolve()) if osz_p.is_file() else None)
 
         contcar_p = collected / "CONTCAR"
         contcar_path = str(contcar_p.resolve()) if contcar_p.is_file() and contcar_p.stat().st_size > 0 else None
@@ -1077,6 +1194,13 @@ class Engine:
             bb["next_collect_ts"] = 0.0
             if cls == "ok":
                 bb["verified_evidence"] = ev
+                if bb.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict):
+                    bb["aimd_completed_steps"] = int(ev["aimd"].get("total_steps") or bb.get("aimd_completed_steps", 0))
+                    segs = list(bb.get("aimd_xdatcar_segments") or [])
+                    xp = ev["aimd"].get("xdatcar_path")
+                    if xp and xp not in segs:
+                        segs.append(xp)
+                    bb["aimd_xdatcar_segments"] = segs
         return True
 
     def _audit_existing(self, led: RunLedger, bid: str, contract: ProtocolContract) -> bool:
@@ -1105,6 +1229,13 @@ class Engine:
             bb["last_findings"] = [f.to_dict() for f in findings[:20]]
             if cls == "ok":
                 bb["verified_evidence"] = ev
+                if bb.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict):
+                    bb["aimd_completed_steps"] = int(ev["aimd"].get("total_steps") or bb.get("aimd_completed_steps", 0))
+                    segs = list(bb.get("aimd_xdatcar_segments") or [])
+                    xp = ev["aimd"].get("xdatcar_path")
+                    if xp and xp not in segs:
+                        segs.append(xp)
+                    bb["aimd_xdatcar_segments"] = segs
         return True
 
     def _spawn_static_child(self, led: RunLedger, bid: str) -> bool:
@@ -1127,6 +1258,11 @@ class Engine:
             if child_id not in s["branches"]:
                 s["branches"][child_id] = {
                     "id": child_id, "group": b["group"], "stage": "static", "want_static": False,
+                    "want_dos": bool(b.get("want_dos", False)),
+                    "dos_kpoints_grid": b.get("dos_kpoints_grid"),
+                    "nedos": int(b.get("nedos", 2000)),
+                    "dos_child_id": None, "dos_child_spawned": False,
+                    "dos_root_id": b.get("dos_root_id") or bid,
                     "coeff": b["coeff"], "is_reference": b["is_reference"],
                     "reference_mode": b.get("reference_mode"),
                     "ref_kpoints_grid": b.get("ref_kpoints_grid"),
@@ -1146,6 +1282,7 @@ class Engine:
             bb = s["branches"][bid]
             bb["static_child_id"] = child_id
             bb["static_child_spawned"] = True
+            bb["dos_child_spawned"] = True  # 交由 static 子分支在收敛后派生 DOS
             bb["status"] = "verified"
             bb["verified_at"] = time.time()
             bb["energy_for_group"] = False
@@ -1153,10 +1290,57 @@ class Engine:
                 bb["verified_evidence"] = bb["last_evidence"]
         return True
 
+    def _spawn_dos_child(self, led: RunLedger, bid: str) -> bool:
+        st = led.load()
+        b = st["branches"][bid]
+        contcar_p = Path(b.get("last_contcar_path") or "")
+        if contcar_p.is_file():
+            canon, pos_sha, sp_order, counts = _canonical_poscar_and_meta(
+                poscar_text=contcar_p.read_text(encoding="utf-8", errors="replace")
+            )
+        else:
+            pos_sha = b["poscar_sha256"]
+            canon = st["structures"][pos_sha]
+            sp_order, counts = b["species_order"], b["counts"]
+        root_id = b.get("dos_root_id") or bid
+        child_id = f"{root_id}__dos"
+        inherit_overrides = {k: v for k, v in (b.get("overrides") or {}).items() if k in ALLOWED_RENDER_OVERRIDES}
+        with led.edit() as s:
+            if child_id not in s["branches"]:
+                s["branches"][child_id] = {
+                    "id": child_id, "group": b["group"], "stage": "dos", "want_static": False,
+                    "want_dos": False, "dos_kpoints_grid": b.get("dos_kpoints_grid"),
+                    "nedos": int(b.get("nedos", 2000)),
+                    "dos_child_id": None, "dos_child_spawned": True, "dos_root_id": root_id,
+                    "coeff": 0.0, "is_reference": False,
+                    "reference_mode": None, "ref_kpoints_grid": None,
+                    "ref_ismear": None, "ref_sigma": None,
+                    "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
+                    "species_order": sp_order, "counts": counts,
+                    "overrides": inherit_overrides, "attempt": 0, "status": "planned",
+                    "static_child_id": None, "static_child_spawned": True, "parent_id": bid,
+                    "energy_for_group": False, "use_cache": b.get("use_cache", True),
+                    "scf_retries": 0, "ionic_resumes": 0,
+                    "extra_scf_budget": 0, "extra_ionic_budget": 0,
+                    "gate_seq": 0, "collect_attempts": 0, "recollect_seq": 0,
+                }
+                s["branch_order"].append(child_id)
+            s["structures"][pos_sha] = canon
+            bb = s["branches"][bid]
+            bb["dos_child_id"] = child_id
+            bb["dos_child_spawned"] = True
+            bb["status"] = "verified"
+            bb["verified_at"] = time.time()
+            if bb.get("last_evidence"):
+                bb["verified_evidence"] = bb["last_evidence"]
+        self._store_cache_if_eligible(led.load(), bid)
+        return True
+
     # ─────────────────── 人工控制：闸门批准与主动终止 ───────────────────
 
-    def approve(self, project: str, run_id: str, gate_id: str, choice: str, by: str = "user") -> dict[str, Any]:
-        led = RunLedger(project, run_id)
+    def approve(self, project: str, run_id: str, gate_id: str, choice: str, by: str = "user",
+                task_id: Optional[str] = None) -> dict[str, Any]:
+        led = RunLedger(project, run_id, task_id=task_id)
         if not led.exists():
             return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
         st_pre = led.load()
@@ -1197,9 +1381,10 @@ class Engine:
         return res
 
     def abort_branches(self, project: str, run_id: str,
-                       branch_ids: Optional[list[str]] = None) -> dict[str, Any]:
+                       branch_ids: Optional[list[str]] = None,
+                       task_id: Optional[str] = None) -> dict[str, Any]:
         """主动终止分支：在跑作业先记 failed_terminal，再在锁外调调度器取消（不留孤儿作业）。"""
-        led = RunLedger(project, run_id)
+        led = RunLedger(project, run_id, task_id=task_id)
         if not led.exists():
             return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
         cancel_groups: dict[str, list[str]] = {}
@@ -1229,8 +1414,8 @@ class Engine:
     # ─────────────────── 结果合成与闸门唤醒循环 ───────────────────
 
     def synthesize(self, project: str, run_id: str, write: bool = False,
-                   write_note: bool = False) -> dict[str, Any]:
-        led = RunLedger(project, run_id)
+                   write_note: bool = False, task_id: Optional[str] = None) -> dict[str, Any]:
+        led = RunLedger(project, run_id, task_id=task_id)
         st = led.load()
         branches = st["branches"]
         groups: dict[str, dict[str, Any]] = {}
@@ -1401,6 +1586,44 @@ class Engine:
                     "coeff_sum_check": round(coeff_sum, 6),
                 }
 
+        dos_results: dict[str, dict[str, Any]] = {}
+        for bid in st["branch_order"]:
+            b = branches.get(bid)
+            if not b or b.get("stage") != "dos":
+                continue
+            ev = b.get("verified_evidence") or b.get("last_evidence") or {}
+            dinfo = dict(ev.get("dos") or {})
+            dos_results[bid] = {
+                "branch_id": bid, "parent_id": b.get("parent_id"),
+                "status": b.get("status"), "audit_class": b.get("audit_class"),
+                "energy_eV": ev.get("energy_ev"),
+                "has_vasprun": bool(dinfo.get("has_vasprun")),
+                "has_doscar": bool(dinfo.get("has_doscar")),
+                "band_gap_eV": dinfo.get("band_gap_eV"),
+                "cbm_eV": dinfo.get("cbm_eV"), "vbm_eV": dinfo.get("vbm_eV"),
+                "is_direct": dinfo.get("is_direct"), "efermi_eV": dinfo.get("efermi_eV"),
+                "tdos_png": dinfo.get("tdos_png"), "tdos_txt": dinfo.get("tdos_txt"),
+                "vasprun_path": dinfo.get("vasprun_path"), "doscar_path": dinfo.get("doscar_path"),
+            }
+
+        aimd_results: dict[str, dict[str, Any]] = {}
+        for bid in st["branch_order"]:
+            b = branches.get(bid)
+            if not b or b.get("stage") != "aimd":
+                continue
+            ev = b.get("verified_evidence") or b.get("last_evidence") or {}
+            ainfo = dict(ev.get("aimd") or {})
+            aimd_results[bid] = {
+                "branch_id": bid, "status": b.get("status"), "audit_class": b.get("audit_class"),
+                "completed_steps": int(b.get("aimd_completed_steps") or ainfo.get("total_steps") or 0),
+                "target_steps": int(b.get("aimd_steps") or ainfo.get("target_steps") or 0),
+                "resumes": int(b.get("aimd_resumes") or 0),
+                "mean_temp_K": ainfo.get("mean_temp_K"), "std_temp_K": ainfo.get("std_temp_K"),
+                "target_temp_K": b.get("aimd_temp"), "ensemble": b.get("aimd_ensemble", "nvt"),
+                "potim_fs": b.get("aimd_potim", 1.0),
+                "xdatcar_segments": list(b.get("aimd_xdatcar_segments") or []),
+            }
+
         failed_branches = [bid for bid, b in branches.items() if b.get("status") == "failed_terminal"]
         open_gates = [
             {k: g.get(k) for k in ("gate_id", "kind", "branch_id", "question", "options")}
@@ -1416,23 +1639,77 @@ class Engine:
             "contract_hash": st.get("contract_hash"),
             "verified_or_reused_count": sum(1 for b in branches.values() if b.get("status") in ("verified", "reused")),
             "failed_branches": failed_branches, "open_gates_count": len(open_gates),
-            "open_gates": open_gates, "groups": groups, "equations": equations_out, "rows": rows,
+            "open_gates": open_gates, "groups": groups, "equations": equations_out,
+            "dos_results": dos_results, "aimd_results": aimd_results, "rows": rows,
             "generated_at": time.time(),
         }
         if write:
             _write_reports(led.dir, result, st, write_note=write_note)
         return result
 
+    def anomaly_packets(self, project: str, run_id: str,
+                        branch_ids: Optional[list[str]] = None,
+                        max_chars: int = 2500,
+                        task_id: Optional[str] = None) -> dict[str, dict[str, Any]]:
+        """只读构造有界异常证据包（供 wake_event.json 与宿主 LLM 诊断插座直接消费）。"""
+        try:
+            from .sockets import build_anomaly_packet
+        except ImportError:  # pragma: no cover
+            from matcalc.agent_core.sockets import build_anomaly_packet
+
+        led = RunLedger(project, run_id, task_id=task_id)
+        if not led.exists():
+            return {}
+        st = led.load()
+        branches = st.get("branches") or {}
+        if branch_ids:
+            targets = [bid for bid in branch_ids if bid in branches]
+        else:
+            targets = [
+                bid for bid in st.get("branch_order") or []
+                for b in [branches.get(bid) or {}]
+                if b.get("status") in ("waiting_human", "failed_terminal", "submit_failed")
+                or (b.get("audit_class") and b.get("audit_class") != "ok")
+            ][:8]
+        out: dict[str, dict[str, Any]] = {}
+        for bid in targets:
+            b = branches[bid]
+            tail = ""
+            ev = b.get("last_evidence") or {}
+            op = ev.get("outcar_path")
+            if op:
+                p_out = Path(op)
+                p_vout = p_out.with_name("vasp.out")
+                cand_log = p_vout if p_vout.is_file() else (p_out if p_out.is_file() else None)
+                if cand_log is not None:
+                    try:
+                        tail = cand_log.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    except OSError:
+                        tail = ""
+            elif b.get("submit_error"):
+                tail = str(b.get("submit_error"))[-800:]
+            raw_pkt = build_anomaly_packet(b, b.get("last_findings") or [], tail_log=tail, max_chars=max_chars)
+            try:
+                out[bid] = json.loads(raw_pkt)
+            except ValueError:
+                out[bid] = {"branch_id": bid, "raw": raw_pkt[:max_chars]}
+        return out
+
     def run_loop(self, project: str, run_id: str, poll_interval: float = 30.0,
-                 max_wall_seconds: float = 86400.0) -> dict[str, Any]:
+                 max_wall_seconds: float = 86400.0,
+                 task_id: Optional[str] = None) -> dict[str, Any]:
         t0 = time.monotonic()
-        led = RunLedger(project, run_id)
+        led = RunLedger(project, run_id, task_id=task_id)
         reason = "error"
         err_msg = None
         st: Optional[dict[str, Any]] = None
         try:
             while True:
-                t_res = self.tick(project, run_id)
+                t_res = (
+                    self.tick(project, run_id, task_id=task_id)
+                    if task_id is not None
+                    else self.tick(project, run_id)
+                )
                 if t_res.get("busy"):
                     reason = "busy"
                     break
@@ -1482,10 +1759,13 @@ class Engine:
             except Exception:  # noqa: BLE001
                 pass
 
-        summary = self.synthesize(
-            project, run_id, write=(reason != "busy"),
-            write_note=(reason in ("done", "done_with_failures")),
-        )
+        synth_kw: dict[str, Any] = {
+            "write": (reason != "busy"),
+            "write_note": (reason in ("done", "done_with_failures")),
+        }
+        if task_id is not None:
+            synth_kw["task_id"] = task_id
+        summary = self.synthesize(project, run_id, **synth_kw)
         if st is None:
             try:
                 st = led.load()
@@ -1505,7 +1785,7 @@ class Engine:
             except Exception:  # noqa: BLE001
                 pass
         wake: dict[str, Any] = {
-            "reason": reason, "project": project, "run_id": run_id,
+            "reason": reason, "project": project, "task_id": tid, "run_id": run_id,
             "simulated": summary["simulated"], "complete": summary["complete"],
             "gates": summary["open_gates"], "summary_groups": {
                 k: {"complete": g["complete"], "value_eV": g["value_eV"],
@@ -1518,6 +1798,14 @@ class Engine:
         }
         if err_msg:
             wake["error"] = err_msg
+        if reason in ("human_gate", "done_with_failures", "error"):
+            try:
+                pkt_kw: dict[str, Any] = {"max_chars": 2500}
+                if task_id is not None:
+                    pkt_kw["task_id"] = task_id
+                wake["anomaly_packets"] = self.anomaly_packets(project, run_id, **pkt_kw)
+            except Exception:  # noqa: BLE001
+                wake["anomaly_packets"] = {}
         if reason != "busy":
             _atomic_write_json(led.dir / "wake_event.json", wake)
         return wake
@@ -1605,6 +1893,33 @@ def _write_reports(rdir: Path, summary: dict[str, Any], st: dict[str, Any], writ
         ms, de = r.get("relax_static_mag_shift_uB"), r.get("relax_static_dE_eV")
         lines.append(f"| {r['group']} | {r['branch_id']} | {r['coeff']:g} | {r['energy_eV']} | {r['energy_source']} | "
                      f"{r['status']}/{r['audit_class']} | {'' if ms is None else ms} | {'' if de is None else de} |")
+    if summary.get("dos_results"):
+        lines += [
+            "", "## 态密度 / 带隙结果（DOS）", "",
+            "| 分支 | 状态 | 带隙(eV) | 费米能(eV) | DOSCAR | vasprun | TDOS 图 |",
+            "|---|---|---:|---:|---|---|---|",
+        ]
+        for bid, dr in summary["dos_results"].items():
+            bg = "" if dr.get("band_gap_eV") is None else f"{dr['band_gap_eV']}"
+            ef = "" if dr.get("efermi_eV") is None else f"{dr['efermi_eV']}"
+            lines.append(
+                f"| {bid} | {dr.get('status')}/{dr.get('audit_class')} | {bg} | {ef} | "
+                f"{'✓' if dr.get('has_doscar') else '✗'} | {'✓' if dr.get('has_vasprun') else '✗'} | "
+                f"{dr.get('tdos_png') or ''} |"
+            )
+    if summary.get("aimd_results"):
+        lines += [
+            "", "## 分子动力学轨迹（AIMD）", "",
+            "| 分支 | 系综 | 状态 | 步数(完成/目标) | 续算次数 | 平均温度(K) | XDATCAR 段数 |",
+            "|---|---|---|---|---:|---:|---:|",
+        ]
+        for bid, ar in summary["aimd_results"].items():
+            mt = "" if ar.get("mean_temp_K") is None else f"{ar['mean_temp_K']}"
+            lines.append(
+                f"| {bid} | {ar.get('ensemble')} | {ar.get('status')}/{ar.get('audit_class')} | "
+                f"{ar.get('completed_steps')}/{ar.get('target_steps')} | {ar.get('resumes')} | "
+                f"{mt} | {len(ar.get('xdatcar_segments') or [])} |"
+            )
     lines += [
         "", "---",
         "知识成熟度说明：本报告为工程计算产物；长期结论须按 Vault 门禁以 `candidate` 片段进入，经人工核验后才可晋升。",

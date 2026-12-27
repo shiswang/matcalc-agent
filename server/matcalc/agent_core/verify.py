@@ -326,12 +326,21 @@ def audit_input_set(input_dir: os.PathLike | str, contract: ProtocolContract,
     if "NSW" in incar:
         try:
             nsw = int(float(incar["NSW"].split()[0]))
-            if stage == "static" and nsw != 0:
-                out.append(make_finding("error", "INPUT_STAGE_MISMATCH", f"static 阶段但 INCAR NSW={nsw}（非 0）"))
-            if stage == "relax" and nsw == 0:
-                out.append(make_finding("error", "INPUT_STAGE_MISMATCH", "relax 阶段但 INCAR NSW=0"))
+            if stage in ("static", "dos") and nsw != 0:
+                out.append(make_finding("error", "INPUT_STAGE_MISMATCH", f"{stage} 阶段但 INCAR NSW={nsw}（非 0）"))
+            if stage in ("relax", "aimd") and nsw <= 0:
+                out.append(make_finding("error", "INPUT_STAGE_MISMATCH", f"{stage} 阶段但 INCAR NSW={nsw}（须 >0）"))
         except (ValueError, IndexError):
             pass
+    if stage == "aimd":
+        try:
+            ibr = int(float(incar.get("IBRION", "-99").split()[0]))
+            if ibr != 0:
+                out.append(make_finding("error", "INPUT_STAGE_MISMATCH", f"aimd 阶段须 IBRION=0，当前为 {ibr}"))
+        except (ValueError, IndexError):
+            out.append(make_finding("error", "INPUT_STAGE_MISMATCH", "aimd 阶段缺少合法 IBRION=0"))
+    if stage == "dos" and "LORBIT" not in incar:
+        out.append(make_finding("warn", "DOS_LORBIT_MISSING", "DOS 阶段建议设置 LORBIT=11 以便投影态密度分析"))
 
     potcar_file = d / "POTCAR"
     if potcar_file.is_file():
@@ -363,10 +372,36 @@ def audit_input_set(input_dir: os.PathLike | str, contract: ProtocolContract,
     return out
 
 
+def parse_aimd_trace(outcar_text: str, oszicar_text: str = "", xdatcar_text: str = "") -> dict[str, Any]:
+    """解析 AIMD 实际完成步数、温度统计、E0 漂移与 XDATCAR 帧数（绝不轻信外部标记文件）。"""
+    osz = oszicar_text or ""
+    temps = [float(x) for x in re.findall(r"\bT=\s*(-?\d+(?:\.\d+)?)", osz)]
+    e0s = [float(x) for x in re.findall(r"\bE0=\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)", osz)]
+    steps_osz = max(len(temps), len(e0s))
+    steps_out = (outcar_text or "").count("TOTAL-FORCE")
+    steps_done = steps_osz if steps_osz > 0 else steps_out
+
+    mean_t = round(sum(temps) / len(temps), 2) if temps else None
+    std_t = (round((sum((t - (sum(temps) / len(temps))) ** 2 for t in temps) / len(temps)) ** 0.5, 2)
+             if len(temps) >= 2 else (0.0 if temps else None))
+    last_e0 = round(e0s[-1], 6) if e0s else None
+    e0_drift = round(max(e0s[-20:]) - min(e0s[-20:]), 6) if len(e0s) >= 2 else None
+    xdat_frames = len(re.findall(r"Direct\s+configuration\s*=", xdatcar_text or "", re.I))
+    return {
+        "steps_done": steps_done,
+        "mean_temp_K": mean_t,
+        "std_temp_K": std_t,
+        "last_e0_eV": last_e0,
+        "e0_drift_eV": e0_drift,
+        "xdatcar_frames": xdat_frames,
+    }
+
+
 def audit_outcar(text: str, contract: ProtocolContract, species_order: list[str],
                  stage: str, expected_nkpts: Optional[int] = None,
                  expected_cores: Optional[int] = None, vasp_out_text: str = "",
-                 u_tol: float = 0.06) -> list[Finding]:
+                 u_tol: float = 0.06, oszicar_text: str = "", xdatcar_text: str = "",
+                 aimd_spec: Optional[dict[str, Any]] = None) -> list[Finding]:
     d = parse_outcar(text, species_order=species_order, vasp_out_text=vasp_out_text)
     out: list[Finding] = []
 
@@ -439,12 +474,12 @@ def audit_outcar(text: str, contract: ProtocolContract, species_order: list[str]
         elif abs(d["cores"] - expected_cores) > 0:
             out.append(make_finding("warn", "CORE_COUNT_DIFFERS", f"预期 {expected_cores} 核，实际报告 {d['cores']} 核"))
 
-    # 5. 阶段一致性（NSW=-1 属弛豫合法值；static 必须 NSW=0；relax 不能 NSW=0）
+    # 5. 阶段一致性（NSW=-1 属弛豫合法值；static/dos 必须 NSW=0；relax/aimd 不能 NSW=0）
     if d["nsw"] is not None:
-        if stage == "static" and d["nsw"] != 0:
-            out.append(make_finding("error", "OUTCAR_STAGE_MISMATCH", f"期望 static，OUTCAR NSW={d['nsw']} 非 0"))
-        elif stage == "relax" and d["nsw"] == 0:
-            out.append(make_finding("error", "OUTCAR_STAGE_MISMATCH", "期望 relax，OUTCAR NSW=0"))
+        if stage in ("static", "dos") and d["nsw"] != 0:
+            out.append(make_finding("error", "OUTCAR_STAGE_MISMATCH", f"期望 {stage}，OUTCAR NSW={d['nsw']} 非 0"))
+        elif stage in ("relax", "aimd") and d["nsw"] == 0:
+            out.append(make_finding("error", "OUTCAR_STAGE_MISMATCH", f"期望 {stage}，OUTCAR NSW=0"))
 
     # 6. 收敛与结束状态
     if not d["normal_end"]:
@@ -453,6 +488,35 @@ def audit_outcar(text: str, contract: ProtocolContract, species_order: list[str]
         out.append(make_finding("error", "OUTCAR_SCF_NOT_CONVERGED", "最后一段电子自洽未出现 EDIFF 收敛标记"))
     if stage == "relax" and not d["ionic_converged"]:
         out.append(make_finding("error", "OUTCAR_IONIC_NOT_CONVERGED", "弛豫未达 required accuracy（离子未收敛）"))
+
+    if stage == "aimd":
+        tr = parse_aimd_trace(text, oszicar_text=oszicar_text, xdatcar_text=xdatcar_text)
+        aspec = dict(aimd_spec or {})
+        prior = int(aspec.get("prior_steps") or 0)
+        target_steps = int(aspec.get("target_steps") or 0)
+        total_steps = prior + tr["steps_done"]
+        if tr["steps_done"] <= 0:
+            out.append(make_finding("error", "AIMD_ZERO_STEPS", "AIMD 实际完成步数为 0（假完成或启动即崩，绝不自动续算）"))
+        else:
+            if target_steps > 0 and total_steps < target_steps:
+                out.append(make_finding(
+                    "error", "AIMD_STEPS_INCOMPLETE",
+                    f"AIMD 累计完成 {total_steps}/{target_steps} 步（本次 {tr['steps_done']} 步），未达目标步数",
+                    steps_done=tr["steps_done"], total_steps=total_steps, target_steps=target_steps,
+                ))
+            if aimd_spec is not None and tr["xdatcar_frames"] <= 0:
+                out.append(make_finding("error", "AIMD_XDATCAR_MISSING", "AIMD 已跑出离子步但 XDATCAR 缺失或无有效轨迹帧"))
+            t_beg = float(aspec.get("target_temp") or 0.0)
+            t_end = float(aspec["temp_end"]) if aspec.get("temp_end") is not None else t_beg
+            tol_pct = float(aspec.get("temp_tol_pct") or 15.0)
+            if t_beg > 0 and abs(t_end - t_beg) < 1e-6 and tr["mean_temp_K"] is not None:
+                dev_pct = abs(tr["mean_temp_K"] - t_beg) / t_beg * 100.0
+                if dev_pct > tol_pct:
+                    out.append(make_finding(
+                        "warn", "AIMD_TEMP_DRIFT",
+                        f"AIMD 平均温度 {tr['mean_temp_K']:.1f} K 相对目标 {t_beg:g} K 偏离 {dev_pct:.1f}%（>{tol_pct:g}%）",
+                        mean_temp_K=tr["mean_temp_K"], target_temp_K=t_beg, dev_pct=round(dev_pct, 2),
+                    ))
 
     if d["toten_ev"] is None and d["sigma0_ev"] is None:
         out.append(make_finding("error", "OUTCAR_NO_ENERGY", "OUTCAR 未解析到任何能量行（可能空跑或未进入 SCF）"))
@@ -499,3 +563,104 @@ def check_numeric_grounding(text: str, verified_values: Iterable[float],
         if not _grounded(tok, verified):
             ungrounded.append(val)
     return ungrounded
+
+
+def extract_dos_summary(collected_dir: os.PathLike | str,
+                        vasprun_override: Optional[os.PathLike | str] = None,
+                        plot_out_dir: Optional[os.PathLike | str] = None,
+                        emin: float = -10.0, emax: float = 10.0) -> dict[str, Any]:
+    """从 DOS 回收目录提取带隙/费米能并可选生成自包含 TDOS 图（PNG + Origin txt）。"""
+    import json as _json
+
+    cdir = Path(collected_dir)
+    vr_path = Path(vasprun_override) if vasprun_override else (cdir / "vasprun.xml")
+    doscar_path = cdir / "DOSCAR"
+    meta_path = cdir / "dos_meta.json"
+
+    res: dict[str, Any] = {
+        "has_vasprun": vr_path.is_file() and vr_path.stat().st_size > 0,
+        "has_doscar": doscar_path.is_file() and doscar_path.stat().st_size > 0,
+        "band_gap_eV": None, "cbm_eV": None, "vbm_eV": None,
+        "is_direct": None, "efermi_eV": None,
+        "tdos_png": None, "tdos_txt": None,
+        "vasprun_path": (str(vr_path.resolve()) if vr_path.is_file() else None),
+        "doscar_path": (str(doscar_path.resolve()) if doscar_path.is_file() else None),
+    }
+
+    if res["has_vasprun"]:
+        try:
+            from pymatgen.electronic_structure.core import Spin
+            from pymatgen.io.vasp.outputs import Vasprun
+
+            v = Vasprun(str(vr_path), parse_projected_eigen=False, exception_on_bad_xml=False)
+            try:
+                gap, cbm, vbm, is_dir = v.eigenvalue_band_properties
+                res["band_gap_eV"] = round(float(gap), 6)
+                res["cbm_eV"] = round(float(cbm), 6) if cbm is not None else None
+                res["vbm_eV"] = round(float(vbm), 6) if vbm is not None else None
+                res["is_direct"] = bool(is_dir)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                res["efermi_eV"] = round(float(v.efermi), 6)
+            except Exception:  # noqa: BLE001
+                pass
+
+            if plot_out_dir is not None:
+                pdir = Path(plot_out_dir)
+                pdir.mkdir(parents=True, exist_ok=True)
+                try:
+                    import matplotlib
+                    matplotlib.use("Agg")
+                    import matplotlib.pyplot as plt
+
+                    tdos = v.tdos
+                    ef = float(tdos.efermi)
+                    mask = (tdos.energies - ef >= emin) & (tdos.energies - ef <= emax)
+                    en = tdos.energies[mask] - ef
+                    fig, ax = plt.subplots(figsize=(6, 4.2), dpi=140)
+                    ax.plot(en, tdos.densities[Spin.up][mask], color="#2b6cb0", lw=1.3, label="spin-up")
+                    has_dn = Spin.down in tdos.densities
+                    if has_dn:
+                        ax.plot(en, -tdos.densities[Spin.down][mask], color="#c53030", lw=1.3, label="spin-down")
+                        ax.axhline(0, color="gray", lw=0.6)
+                    else:
+                        ax.fill_between(en, tdos.densities[Spin.up][mask], alpha=0.22, color="#2b6cb0")
+                    ax.axvline(0, color="black", ls="--", lw=0.8)
+                    ax.set_xlabel("E - E_F (eV)")
+                    ax.set_ylabel("DOS (states/eV)")
+                    formula = v.final_structure.composition.reduced_formula
+                    ax.set_title(f"Total DOS — {formula}")
+                    ax.legend(loc="best", fontsize=8)
+                    fig.tight_layout()
+                    png_p = pdir / "tdos.png"
+                    fig.savefig(str(png_p))
+                    plt.close(fig)
+                    res["tdos_png"] = str(png_p.resolve())
+
+                    txt_p = pdir / "tdos.txt"
+                    hdr = ["E-EF(eV)", "TDOS_up"] + (["TDOS_down"] if has_dn else [])
+                    lines = ["# " + "\t".join(hdr)]
+                    up_arr = tdos.densities[Spin.up][mask]
+                    dn_arr = tdos.densities[Spin.down][mask] if has_dn else None
+                    for i in range(len(en)):
+                        row = [f"{en[i]:.4f}", f"{up_arr[i]:.6f}"]
+                        if dn_arr is not None:
+                            row.append(f"{dn_arr[i]:.6f}")
+                        lines.append("\t".join(row))
+                    txt_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    res["tdos_txt"] = str(txt_p.resolve())
+                except Exception as exc:  # noqa: BLE001
+                    res["plot_error"] = str(exc)[:200]
+        except Exception as exc:  # noqa: BLE001
+            res["parse_error"] = str(exc)[:200]
+
+    if res["band_gap_eV"] is None and meta_path.is_file():
+        try:
+            meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+            for k in ("band_gap_eV", "cbm_eV", "vbm_eV", "is_direct", "efermi_eV"):
+                if meta.get(k) is not None and res.get(k) is None:
+                    res[k] = meta[k]
+        except (OSError, ValueError):
+            pass
+    return res

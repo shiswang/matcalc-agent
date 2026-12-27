@@ -58,7 +58,9 @@ metadata:
   - 自有体系若参考 `suggest_u` 填 U，标 `"u_source": "advisory"` ——引擎会在提交前强制挂 `non_mp_u` 闸门请用户拍板；用户已拍板过的值标 `"user_confirmed"` 不再重复问。
   - 含 f 电子体系加 U 须配 `"ldau_l": {"Ce": 3}`，`LMAXMIX=6` 自动展开。
 - `branches`（每个分支）：
-  - `id`（唯一，只用安全字符）、`stage`（`"relax"` 或 `"static"`）、`want_static`（relax 默认 `true`：收敛后自动派生 `NSW=0, IBRION=-1, ISIF=2, ICHARG=2, ISTART=0` 的静态子分支，结算**只用静态能量**）。
+  - `id`（唯一，只用安全字符）、`stage`（`"relax"` / `"static"` / `"dos"` / `"aimd"`）、`want_static`（relax 默认 `true`：收敛后自动派生 `NSW=0, IBRION=-1, ISIF=2, ICHARG=2, ISTART=0` 的静态子分支，结算**只用静态能量**）。
+  - **DOS 选项**：独立 `stage: "dos"` 或在 `relax`/`static` 分支加 `"want_dos": true`（可选 `dos_kpoints_grid`、`nedos`），自动派生 `<id>__dos`、回收 `vasprun.xml`/`DOSCAR`、提取带隙并生成 `tdos.png`（不参与组能量求和）。
+  - **AIMD 选项**：`stage: "aimd"` 配 `aimd_steps`、`aimd_temp`（可选 `aimd_temp_end`、`aimd_potim`、`aimd_ensemble: "nvt"|"npt"`、`aimd_temp_tol_pct`），按 `OSZICAR`/`XDATCAR` 真实步数审计、有界 `CONTCAR` 断点续算并记录全部分段 `XDATCAR`。
   - `group`：比较组名。**不同化学计量体系的参考项只有在同一反应方程里才放同一 `group` 和 `coeff`**。
   - `coeff`：组结算值 $E_{\text{group}} = \sum_i \nu_i E_i$ 的化学计量系数。例如 O 空位形成能 $E_f = E_{\text{缺陷}} - E_{\text{母体}} + \frac{1}{2}E_{\text{O}_2}$：缺陷分支 `coeff: 1.0`、母体 `coeff: -1.0`、O₂ 参考 `coeff: 0.5` 且 `"is_reference": true, "reference_mode": "molecule"`（分子参考自动用 Γ `1×1×1`、`ISMEAR=0`、`SIGMA=0.01`、关闭 `+U`，同时锁定 `ENCUT`/`IVDW`/`POTCAR`）。
   - `equations`（可选顶层字段，推荐用于多位点共享同一母体与 O₂/N₂ 参考态）：`{"Ef_A": {"site_A": 1.0, "parent": -1.0, "O2": 0.5}, "Ef_B": {"site_B": 1.0, "parent": -1.0, "O2": 0.5}}`；母体和参考态只跑一次，自动只取静态子分支能量，并在同化学计量族内做 `<0.1 eV` 置信度检查。
@@ -110,12 +112,14 @@ $env:PYTHONIOENCODING='utf-8'
 - 若用户要求中途停掉某分支或整个 run，用：
   `.\.venv\Scripts\python.exe scripts\agent_core.py abort --project <P> --run <R> --branch <B>`（省略 `--branch` 终止全部未完成分支；会自动对在跑 `job_id` 下发 `scancel`/`qdel`）。
 
-### 5. 手动单步排障（可选）
+### 5. 手动单步排障与接地校核（可选；同项目多任务均含 `r001` 时可加 `--task <T>` 消歧）
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\agent_core.py status --project <P> --run <R>   # 纯本地只读
-.\.venv\Scripts\python.exe scripts\agent_core.py plan --project <P> --run <R>     # 纯本地只读预览下一动作
-.\.venv\Scripts\python.exe scripts\agent_core.py tick --project <P> --run <R>     # 推进一轮到当前可推进边界
+.\.venv\Scripts\python.exe scripts\agent_core.py status --project <P> [--task <T>] --run <R>           # 纯本地只读
+.\.venv\Scripts\python.exe scripts\agent_core.py plan --project <P> [--task <T>] --run <R>             # 纯本地只读预览下一动作
+.\.venv\Scripts\python.exe scripts\agent_core.py anomaly-packet --project <P> [--task <T>] --run <R>   # 只读导出有界异常包（wake_event.json 也会自动附带）
+.\.venv\Scripts\python.exe scripts\agent_core.py check-grounding --project <P> [--task <T>] --run <R> --text "<待汇报文案>"  # 数值接地校验
+.\.venv\Scripts\python.exe scripts\agent_core.py tick --project <P> [--task <T>] --run <R>             # 推进一轮到当前可推进边界
 ```
 
 ## 能力边界与常见坑
