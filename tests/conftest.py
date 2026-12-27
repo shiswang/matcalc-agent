@@ -106,6 +106,21 @@ def clean_outputs_sandbox():
     shutil.rmtree(_SANDBOX, ignore_errors=True)
 
 
+def pytest_unconfigure(config):
+    """测试结束后自动清理仓库内 basetemp，避免 50MB+ 临时产物在根目录堆积。"""
+    bt = getattr(config.option, "basetemp", None)
+    if not bt:
+        return
+    p = Path(bt)
+    p = (ROOT / p).resolve() if not p.is_absolute() else p.resolve()
+    root_res = ROOT.resolve()
+    cache_root = (root_res / ".pytest_cache").resolve()
+    is_under_cache = p.parent == cache_root
+    is_root_pytest_tmp = p.parent == root_res and p.name.startswith(".pytest_tmp")
+    if (is_under_cache or is_root_pytest_tmp) and p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+
+
 # ---------- 绘图产物隔离 ----------
 
 @pytest.fixture()

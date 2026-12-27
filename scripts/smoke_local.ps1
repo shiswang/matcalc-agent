@@ -1,4 +1,4 @@
-# smoke_local.ps1 — 离线验收入口（逻辑在 smoke_local.py，避免 PS 编码问题）
+﻿# smoke_local.ps1 — 离线验收入口（逻辑在 smoke_local.py，避免 PS 编码问题）
 # 用法：仓库根执行  .\scripts\smoke_local.ps1
 
 $ErrorActionPreference = "Stop"
@@ -19,12 +19,10 @@ Write-Host "== Offline smoke ==" -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { throw "smoke_local.py failed" }
 
 Write-Host "== pytest sample ==" -ForegroundColor Cyan
-& $py -m pytest tests/test_registry.py tests/test_structures.py -q --basetemp=.pytest_tmp_smoke
+& $py -m pytest tests/test_registry.py tests/test_structures.py -q --basetemp=.pytest_cache/smoke_tmp
 if ($LASTEXITCODE -ne 0) { throw "pytest sample failed" }
-# basetemp 留在仓库根会积灰：验收通过就地清掉（Windows 下 pytest 临时目录常有 ACL 冲突）
-Remove-Item -Recurse -Force (Join-Path $root ".pytest_tmp_smoke") -ErrorAction SilentlyContinue
-# basetemp 留在仓库根会积灰：验收通过就地清掉（Windows 下 pytest 临时目录常有 ACL 冲突）
-Remove-Item -Recurse -Force (Join-Path $root ".pytest_tmp_smoke") -ErrorAction SilentlyContinue
+# basetemp 验收通过就地清掉（conftest 也会自动清理，这里做双保险）
+Remove-Item -Recurse -Force (Join-Path $root ".pytest_cache\smoke_tmp") -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "SMOKE PASS - see MCP.md for client config" -ForegroundColor Green

@@ -51,7 +51,7 @@
 - Windows 无头 SSH：用绝对路径 `C:\Windows\System32\OpenSSH\ssh.exe` + `-n`。
 - pymatgen `Poscar.get_str()` 物种行可能错位 → 统一 `structures._to_vasp5_poscar()`。
 - 改 `server/main.py` 后 MCP 进程**不热载**，需重启后由下次调用拉起。
-- pytest 用 `--basetemp=.pytest_tmp_<标识>`（系统 Temp 可能 ACL 拒绝）。
+- pytest 默认使用 `pytest.ini` 的 `--basetemp=.pytest_cache/basetemp` 并在退出时自动清理（避开系统 Temp ACL 冲突，也不在仓库根留 `.pytest_tmp*`）；如需自定义标识用 `--basetemp=.pytest_cache/tmp_<标识>`。
 - 控制台中文/Å 输出前设 `PYTHONIOENCODING=utf-8`。
 - **VASP 多核 PBS 必须 `mpirun -np $NPROC -machinefile $PBS_NODEFILE`**；裸 `vasp_std` 会单核。开跑后查 `running on N total cores`。
 - **LDAUL/LDAUU/LDAUJ 长度必须等于 POSCAR 物种数**，且与物种序一一对应。
@@ -65,7 +65,7 @@
 ## 提交前自检
 
 ```text
-1. .venv\Scripts\python.exe -m pytest tests -q --basetemp=.pytest_tmp_self
+1. .venv\Scripts\python.exe -m pytest tests -q
 2. node --test tests/test_dsh_plugin.mjs   （若改了 dsh-plugin）
 3. 工具数仍为 63
 4. git status：无 outputs/ potcars/ clusters.json 密钥
