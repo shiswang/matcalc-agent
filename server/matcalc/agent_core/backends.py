@@ -580,7 +580,8 @@ class SshBackend:
 
         scheduler = str(cfg.get("scheduler", "slurm")).lower()
         pmode = self.potcar_mode(node_name)
-        quarantined = (node_name in DEFAULT_QUARANTINED_VASP_NODES) or bool(cfg.get("vasp_quarantined"))
+        vq = cfg.get("vasp_quarantined")
+        quarantined = (vq is True) or (node_name in DEFAULT_QUARANTINED_VASP_NODES and vq is not False)
         if quarantined:
             warnings.append(f"节点 {node_name} 位于 VASP 批处理隔离名单（历史 SIGSEGV），提交需人工闸门确认")
 
@@ -620,12 +621,15 @@ class SshBackend:
             f"WR={_sh_path(workroot)}",
             'if [ -d "$WR" ]; then echo "WORKROOT_EXIST=1"; DF_TARGET="$WR"; else echo "WORKROOT_EXIST=0"; DF_TARGET="$HOME"; fi',
             'echo "DF_AVAIL=$(df -h "$DF_TARGET" 2>/dev/null | awk \'NR==2 {print $4}\')"',
+            # Intel oneAPI setvars.sh / module 脚本会引用未定义变量，必须在 set +u 下加载，否则 bash 直接中止
+            "set +u",
             "{",
         ]
         if setup:
             lines.append(f"  {setup}")
         lines += [
             "} >/dev/null 2>&1 || true",
+            "set -u",
             f"VEXE={_sh_path(exe)}",
             'if [ -x "$VEXE" ] || command -v "$VEXE" >/dev/null 2>&1; then echo "VASP_OK=1"; else echo "VASP_OK=0"; fi',
             f"MCMD={_sh_path(mpirun_cmd)}",

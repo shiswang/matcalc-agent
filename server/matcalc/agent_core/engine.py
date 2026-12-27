@@ -336,7 +336,7 @@ class Engine:
         node_policy = {
             "scheduler": str(node_cfg.get("scheduler", "slurm")),
             "max_ppn": int(node_cfg.get("max_ppn", 64)),
-            "vasp_quarantined": bool(node_cfg.get("vasp_quarantined", False)),
+            "vasp_quarantined": (bool(node_cfg["vasp_quarantined"]) if "vasp_quarantined" in node_cfg and node_cfg["vasp_quarantined"] is not None else None),
         }
 
         b_map: dict[str, Any] = {}
@@ -472,7 +472,7 @@ class Engine:
         node_policy = {
             "scheduler": node_cfg.get("scheduler", "slurm"),
             "max_ppn": node_cfg.get("max_ppn", 64),
-            "vasp_quarantined": bool(node_cfg.get("vasp_quarantined", False)),
+            "vasp_quarantined": (bool(node_cfg["vasp_quarantined"]) if "vasp_quarantined" in node_cfg and node_cfg["vasp_quarantined"] is not None else None),
         }
         transitions: list[dict[str, Any]] = []
         total_steps = 0

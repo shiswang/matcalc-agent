@@ -347,3 +347,66 @@ def test_doctor_slurm_torque_quarantine_and_cli(monkeypatch, capsys):
     j = json.loads(out_line)
     assert j["ok"] is False
 
+
+def test_hzw_explicit_unquarantine_torque_extra_env_and_doctor_set_plus_u(tmp_path, monkeypatch):
+    """实机适配回归：hzw 显式 vasp_quarantined=False 解除隔离、Torque 支持 LD_LIBRARY_PATH/extra_env、doctor 加载 oneAPI 前 set +u。"""
+    from server.matcalc.agent_core.backends import SshBackend
+    from server.matcalc.agent_core.inputs import render_job_script
+
+    # 1. doctor 脚本在 source setup 前后必须用 set +u / set -u 包裹（防 Intel oneAPI setvars.sh 触发 unbound variable）
+    ssh = SshBackend()
+    cap = {}
+    monkeypatch.setattr(ssh, "node_cfg", lambda n: {
+        "host": "u@hzw.example", "port": 22, "scheduler": "torque", "queue": "hzw", "max_ppn": 96,
+        "vasp_setup": "source /data/intel/oneapi/setvars.sh > /dev/null 2>&1",
+        "vasp_exe": "/opt/vasp.5.4.4/bin/vasp_std", "workroot": "~/matcalc",
+        "potcar_mode": "remote_cat", "local_potcar_lib": "/data/potpaw",
+        "vasp_quarantined": False, "notes": [],
+    })
+
+    def fake_run(cfg, rc, timeout=None, stdin_script=None):
+        cap["script"] = stdin_script or ""
+        return {
+            "exit": 0,
+            "stdout": "DOCTOR_OK=1\nVASP_OK=1\nMPIRUN_OK=1\nWORKROOT_EXIST=1\nPOTCAR_LIB_EXIST=1\nPOTCAR_COUNT=314\nQSTAT_OK=1\nMEM_AVAIL_GB=174\n",
+            "stderr": "",
+        }
+
+    monkeypatch.setattr(ssh, "_run_remote", fake_run)
+    dres = ssh.doctor("hzw")
+    assert dres["ok"] is True and dres["quarantined"] is False
+    sc = cap["script"]
+    assert "set +u\n{\n  source /data/intel/oneapi/setvars.sh" in sc
+    assert "} >/dev/null 2>&1 || true\nset -u" in sc
+
+    # 2. Torque 作业脚本支持 ld_library_prepend 与 extra_env（如 I_MPI_FABRICS=shm）
+    pbs = render_job_script(
+        {
+            "scheduler": "torque", "queue": "hzw", "max_ppn": 96,
+            "vasp_setup": "source /data/intel/oneapi/setvars.sh > /dev/null 2>&1",
+            "vasp_exe": "/opt/vasp.5.4.4/bin/vasp_std",
+            "ld_library_prepend": "/home/hzw/.conda/envs/casm/lib",
+            "extra_env": {"I_MPI_FABRICS": "shm"},
+        },
+        job_name="mc1234", ppn=8,
+    )
+    assert "export LD_LIBRARY_PATH=/home/hzw/.conda/envs/casm/lib:$LD_LIBRARY_PATH" in pbs
+    assert "export I_MPI_FABRICS=shm" in pbs
+    assert "mpirun -np $NP -machinefile $PBS_NODEFILE /opt/vasp.5.4.4/bin/vasp_std" in pbs
+
+    # 3. 显式 vasp_quarantined=False 的 hzw 在 Engine 中不弹 node_quarantine 闸门；缺省仍隔离
+    monkeypatch.setenv("MATCALC_OUTPUTS_DIR", str(tmp_path))
+    b_unq = SimulatedBackend(node_cfg={
+        "scheduler": "torque", "queue": "hzw", "max_ppn": 96,
+        "vasp_exe": "/opt/vasp.5.4.4/bin/vasp_std", "workroot": "/sim",
+        "vasp_quarantined": False, "notes": [],
+    }, energy_table={"s1": -50.0})
+    eng = Engine(backend=b_unq)
+    st = eng.init_run({
+        "project": "proj_hzw_unq", "task_id": "t_unq", "node": "hzw", "auto_submit": True,
+        "contract": _mp_mn_contract(),
+        "branches": [{"id": "s1", "stage": "static", "poscar_text": _bulk_poscar(5.0)}],
+    })
+    w = eng.run_loop("proj_hzw_unq", st["run_id"], poll_interval=0)
+    assert w["reason"] == "done", w
+

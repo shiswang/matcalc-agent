@@ -34,7 +34,7 @@ def test_hzw_profile():
     assert n["queue"] == "hzw"
     assert n["max_ppn"] == 96
     assert "oneapi/setvars.sh" in n["vasp_setup"]
-    assert n["vasp_exe"].endswith("vasp.6.6.0/bin/vasp_std")
+    assert n["vasp_exe"].endswith(("vasp.5.4.4/bin/vasp_std", "vasp.6.6.0/bin/vasp_std"))
 
 
 def test_bkzhang_profile():
@@ -71,7 +71,7 @@ def test_make_run_pbs_hzw():
         pytest.skip("本机真实拓扑不在——跳过")
     s = mc._make_run_pbs("hzw", "jobhz", 96)
     assert "#PBS -q hzw" in s
-    assert "/home/hzw/software/vasp6.6/vasp.6.6.0/bin/vasp_std" in s
+    assert mc.NODES["hzw"]["vasp_exe"] in s
     assert "setvars.sh" in s
 
 

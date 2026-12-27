@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Optional
 
 try:
@@ -120,6 +121,22 @@ def node_needs_ld_library(node_cfg: dict[str, Any]) -> bool:
     return ("LD_LIBRARY_PATH" in blob and ("SIGSEGV" in blob or "libstdc++" in blob))
 
 
+def _render_extra_env_lines(node_cfg: dict[str, Any]) -> list[str]:
+    raw = node_cfg.get("extra_env")
+    if not isinstance(raw, dict):
+        return []
+    out: list[str] = []
+    for k, v in raw.items():
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ks):
+            raise ValueError(f"extra_env 环境变量名非法: {k!r}")
+        if any(ch in vs for ch in ("\r", "\n", ";", "`", "$(")):
+            raise ValueError(f"extra_env 环境变量值含非法字符: {k}={v!r}")
+        out.append(f"export {ks}={vs}")
+    return out
+
+
 def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
                       mem_gb: Optional[int] = None,
                       potcar_remote_lines: Optional[list[str]] = None,
@@ -135,6 +152,7 @@ def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
     nproc = max(1, min(int(ppn), max_ppn))
     remote_lines = list(potcar_remote_lines or [])
     lib_prepend = node_cfg.get("ld_library_prepend") or "$HOME/.conda/envs/casm/lib"
+    extra_env_lines = _render_extra_env_lines(node_cfg)
 
     if scheduler == "torque":
         mpirun = (node_cfg.get("vasp6_mpirun") if use_vasp6 and node_cfg.get("vasp6_mpirun") else None) or "mpirun"
@@ -150,9 +168,12 @@ def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
         ]
         if setup:
             lines.append(setup)
+        if require_ld_library or node_needs_ld_library(node_cfg):
+            lines.append(f"export LD_LIBRARY_PATH={lib_prepend}:$LD_LIBRARY_PATH")
         if use_vasp6 and node_cfg.get("vasp6_exe"):
             lines.append("export MKL_ENABLE_INSTRUCTIONS=AVX2")
             lines.append("export MKL_CBWR=AUTO")
+        lines.extend(extra_env_lines)
         lines.extend(remote_lines)
         lines += [
             "NP=$(cat $PBS_NODEFILE | wc -l)",
@@ -185,6 +206,7 @@ def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
     if require_ld_library or node_needs_ld_library(node_cfg):
         lines.append(f"export LD_LIBRARY_PATH={lib_prepend}:$LD_LIBRARY_PATH")
     lines += ["export OMP_NUM_THREADS=1", "export MKL_NUM_THREADS=1"]
+    lines.extend(extra_env_lines)
     lines.extend(remote_lines)
     lines.append(f"mpirun -np \"$SLURM_NTASKS\" {exe} > vasp.out 2>&1")
     return "\n".join(lines) + "\n"

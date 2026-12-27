@@ -142,6 +142,8 @@ def preflight_gates(contract: ProtocolContract, node_name: str, branch_id: str,
     qset = set(DEFAULT_QUARANTINED_VASP_NODES if quarantine is None else quarantine)
     if node_cfg and node_cfg.get("vasp_quarantined") is True:
         qset.add(node_name)
+    elif node_cfg and node_cfg.get("vasp_quarantined") is False:
+        qset.discard(node_name)
     cand: list[str] = []
     if node_name in qset:
         cand.append("node_quarantine")
