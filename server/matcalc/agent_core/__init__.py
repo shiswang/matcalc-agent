@@ -1,0 +1,12 @@
+"""MatCalcAgent AgentCore — 契约-证据双闭环自主计算内核。
+
+不在 server/main.py 注册 MCP 工具（保持 63 工具契约锁）；通过 Python 导入或
+`python scripts/agent_core.py` 使用。设计文档见 docs/agent_core_design.md。
+"""
+from .contract import MP_POTCAR_MAP, MP_U_VALUES, ProtocolContract
+from .engine import Engine, SpecValidationError, validate_spec_dict
+
+__all__ = [
+    "ProtocolContract", "MP_POTCAR_MAP", "MP_U_VALUES",
+    "Engine", "SpecValidationError", "validate_spec_dict",
+]

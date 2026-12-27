@@ -1,0 +1,314 @@
+# MatCalcAgent AgentCore 架构设计（v1 · 契约-证据双闭环 + 闸门唤醒）
+
+> 定稿：2026-12-25
+> 架构决策授权：用户明确指示「不用理会现在的市面上的一些架构，完全根据你觉得怎么能够高效精准快速完美的解决问题来设计」，并已指定开发对象为「MatCalcAgent 的智能体/多智能体层（当前仓库）」。因此本文采用自主拍板 + 直接实现，不再做开放式问卷。
+> 地位：在现有 **63 个确定性 MCP 工具**（契约不动）之上新增的**自主执行与核验层**（Python 包 `server/matcalc/agent_core/` + CLI `scripts/agent_core.py` + DSH skill）。
+
+---
+
+## 1. 为什么现有形态不能自主做好材料计算（代码级证据）
+
+我们核对了仓库当前真实实现，自主闭环面临的**不是“提示词不够聪明”，而是结构性缺口**：
+
+| 缺口 | 现状代码证据 | 后果 |
+|---|---|---|
+| 只看 TOTEN 就标 `done` | `workflows.py:621-647` `_vasp_settle` 只要本地 OUTCAR 匹配到最后一个 TOTEN 就置 `done`，不查电子/离子收敛、正常结束、U 值、ISMEAR、POTCAR | 把未收敛或跑错协议的 OUTCAR 当正确结果进入形成能 |
+| `auto_submit` 只认本地已有 OUTCAR | 同上：本地无 OUTCAR 才尝试提交；提交后状态仍是 `waiting_submit`，核心层**没有下载 OUTCAR 的函数** | 不人工搬文件就永远卡住 |
+| `jobs.submit_only` 只会 Torque `qsub` | `jobs.py:46-63, 127` 固定生成 `#PBS` 并执行 `qsub run.pbs`；`vasp_inputs.generate_sbatch` 又默认 `load_config()` 不带 node 参数 | 主力 Slurm 集群（bkzhang）无法走核心 auto_submit；Slurm 脚本漏 `--mem` 永远 PENDING（`MinMemoryCPU`） |
+| 失败无幂等回执 + 远端目录碰撞 | `workflows.py:650-686` 提交失败不写 `submitted_job`，下次 advance 盲目重投；`job_name=f"{idx}_{step['name']}"` 不含 `wf_id`（`jobs.py:117` 远端目录 `<workroot>/<project>/<job_name>`） | SSH 超时但远端已接单 → 重复投两个作业写同一目录；同模板并发任务互相覆盖远端目录 |
+| 无失败态 / 无重试 / 异常丢进度 | `workflows.py:1158-1239` 步骤只有 `pending/waiting_submit/waiting_confirm/done`；handler 抛异常无 `try/except`，循环内已完成的 `key_results` 全部不落盘 | 024 自定义驱动被迫在仓库外猴子补丁 `_STEP_HANDLERS`（纯内存、重启即丢，`run_v2_campaign.py:947-968`），且单个下载失败导致整轮重新 scp |
+| 软错误埋在正常视图字符串里 | handler 返回 `"错误..."` 但不改 status 时，`advance_workflow` 仍 `break`、落盘 revision+1 并返回 `"== 本次推进 =="` 开头文本 | 上层 Agent 用 `startswith("错误")` 判错会漏检；模型每轮解析中文视图字符串又慢又易错 |
+| 真实经验只活在一次性脚本里 | SCF 三级阶梯、`prev/` 归档、OUTCAR 反解 U（容差 0.06）、`NSW=0` 静态阶段审计、`conttar` 续算、远端 `cat` 拼 POTCAR，都只在 `scripts/campaigns/024_CuFeMn_V/` | 换任何别的体系就用不上；会话重启后 MCP 进程根本不认识 `'cu'`/`'v2'` handler |
+| LLM 轮询 / 聊天协作代价高 | `dsh-plugin` 每次 bridge 调用新起 Python（inbox ack 串行 N+1 个子进程）、无超时器、模型消费前就 ack（见 `dsh-plugin/index.js:112-167`） | 慢、丢事件、上下文腐坏；多轮“继续”把数值和位点上下文传丢 |
+
+真实科研事故也早已给出反例：
+- **024 v1 U 键错配**（Mn 6.2 / Fe 3.9 / Ni 4.0 错位）导致整批形成能结论反转（`HANDOFF.md` §7.2）；
+- **INCAR 会撒谎**：回传数据 8/24 目录 INCAR 写 `ISMEAR=-5` 而 OUTCAR 实际是 `1`（§7.8 #3）；
+- **弛豫末态能量 ≠ 统一静态能量**：差 0.002–1.74 eV，17/24 静态与弛豫磁矩跳变，`<0.1 eV` 排序不可信（§7.3/§7.6）；
+- **SCF 三级阶梯被真机验证有效**：`NELM=100` → `NELM=240` → `NELM=240 + AMIX=0.2/BMIX=1e-4/AMIX_MAG=0.8/BMIX_MAG=1e-4`（纯算法参数，不改泛函/k 点/展宽），第 3 级曾救回默认混合卡 2 小时的缺陷（§7.8 #6）。
+
+---
+
+## 2. 目标与非目标
+
+### 目标（按优先级）
+1. **精准（第一优先级）**：
+   - 参数由契约生成并双重核验；**OUTCAR 是运行时协议唯一判据**（反解 U/ISMEAR/ENCUT/IVDW/NSW/POTCAR TITEL 序/核数，不信 INCAR 自报）。
+   - 任何改变物理结果的参数变更（POTCAR 变体、U、ENCUT、k 网格、泛函/展宽）都会产生新的 `contract_hash`；哈希变化自动使旧审批失效、禁止与旧能量混算。
+   - 能量比较只走**统一静态**（弛豫收敛后自动派生静态子任务），并按协议指纹分组；磁矩跳变伴随小能量差时自动降级置信度。
+   - LLM 写的总结必须过**数值接地校验**：每个数字都要能在已核验证据值中找到按小数位数舍入对应的值。
+2. **高效（省 token、省集群机时）**：
+   - 热循环（生成→提交→轮询→收集→协议审计→白名单修复→派生静态→出表）**100% 确定性 Python，0 LLM token**。
+   - **内容寻址去重**：相同 `(contract_hash, role, poscar_sha256)` 的已核验静态结果直接复用（跨 run 项目内缓存，校验文件 sha256 后才复用）。
+   - 远程队列状态**按节点一次 SSH 批量查询**，不做每个分支一次 SSH。
+3. **快速（墙钟时间）**：
+   - 分支级并行在集群上跑；本地多分支一轮 tick 内并行处理收集与核验。
+   - **不可变 attempt 目录**：每次提交/重试都用独立目录 `<branch>/a<attempt>`（本地与远端同构），绝不与在跑作业共用目录、绝不 `mv/rm` 在跑目录。
+   - 超时也安全认领：远端用唯一作业名 + `.job_id` 文件幂等提交，超时重试先查队列与 `.job_id`，认领已有作业而不是重投。
+4. **完美（边界诚实、可恢复）**：
+   - **闸门唤醒（Gate Wake-up）**：自主后台进程一直跑到达标或遇到必须人拍板的闸门，然后写 `wake_event.json` 并退出；在 DSH 里作为后台 Job 运行时，作业结束事件天然唤醒宿主 LLM，只在闸门处打扰用户。
+   - 崩溃/重启任意时刻安全恢复：账本文件锁 + 原子替换 + `revision` CAS + 远端 `.job_id` 回执。
+   - 不直写 Vault：只产 candidate 片段到 `outputs/<project>/reports/note_*.md`。
+
+### 非目标（明确不做）
+- 不改 `server/main.py` 注册循环、不改 `tests/test_registry.py` 的 **63 工具锁**。
+- 不做多角色互相聊天的“AI 公司”（无 Planner/Reviewer/Worker 人格互发自然语言）。
+- 不替换 `workflows.py` 既有模板行为、不修改任何历史 `state.json`（保持存量测试与在跑任务完全不受影响）。
+- 不建第二套长期记忆：账本与缓存都放在 `server/outputs/<project>/`（运行态产物），可重建、可清理，长期知识仍只进 Vault。
+
+---
+
+## 3. 候选方案与取舍（Approaches）
+
+| 方案 | 核心形态 | 为什么取舍 |
+|---|---|---|
+| A. 市场常见多智能体对话框架（AutoGen/CrewAI 式角色群聊，或 ReAct 大循环） | 建模/提交/审查多个 LLM 角色互发消息；每个事件唤醒 LLM 决定下一步 | **否决**：协调靠自然语言会丢精度；LLM 轮询一次几毛到几块且慢；上下文一长就漂移（本会话历史已有“头基朝外/朝内”十轮漂移实证）。它优化的不是物理正确性。 |
+| B. 在 `workflows.py` 模板状态机上继续打补丁 + 新增一批 MCP 工具 | 扩展线性 `step.type`，增加 `failed/retry/collect` 等工具 | **否决**：破坏 63 工具契约或迫使三处同步改共享文件；线性模板表达不了“弛豫收敛后动态派生 N 个静态、同组共享参考态、按指纹分组比较”的分支图；历史 `state.json` 兼容包袱重。 |
+| **C. 契约-证据双闭环 + 闸门唤醒（本设计）** | 独立子包 `matcalc/agent_core/`：不可变契约哈希 → 纯函数四拍（取证/核验/决策/执行）→ 白名单有界修复 → 闸门唤醒。LLM 只在 3 个类型化插座出现 | **采纳**：热路径零 LLM token、每次状态转换有确定性证据与回执；幂等和可比性由代码保证；不碰 63 工具锁和存量 `state.json`；任何 MCP 宿主或纯 Python 都能用。 |
+
+---
+
+## 4. 总体架构：四拍闭环 + 三个窄插座
+
+```text
+┌────────────────────────────────────────────────────────────────────┐
+│ 宿主（DSH 会话 / Claude Code / Codex / 人工终端）                     │
+│  - 把用户需求编译成 spec.json（非 MP 的 U/偏离 MP 赝势必须显式确认）     │
+│  - 后台 Job 启动：python scripts/agent_core.py run --spec spec.json  │
+│       跑到达标或闸门 → 进程退出 → DSH Job 完成通知唤醒宿主            │
+│  - 闸门处：ask_user_question 一次问清 → CLI approve → 再启动 run      │
+└───────────────────────────┬────────────────────────────────────────┘
+                            │ JSON / 文件系统（无长驻 IPC，无会话锁死）
+┌───────────────────────────▼────────────────────────────────────────┐
+│ AgentCore 确定性内核（0 LLM token 热循环）                             │
+│                                                                    │
+│  ① Sense（只读取证）: ledger.json + 本地输入/OUTCAR + adapter.poll  │
+│  ② Verify（确定性核验）: contract 审计 / 输入审计 / 作业脚本审计 /    │
+│                         OUTCAR 协议反解审计 / 数值接地校验          │
+│  ③ Decide（纯函数策略）: policy.decide_branch → 唯一 Action          │
+│  ④ Act（执行器）: backend.{prepare,submit,poll,collect} 执行并写    │
+│                   回执（不可变 attempt 目录 + sha256）               │
+└──────────┬───────────────────────────────────────────┬─────────────┘
+           │ 仅异常超纲/归因困难时                        │ 仅收尾出 prose 时
+┌──────────▼────────────────────┐           ┌────────────▼────────────┐
+│ 插座 B：异常归因（可选 LLM）    │           │ 插座 C：文字解读（可选）  │
+│ 输入：≤4KB 有界证据包           │           │ 输入：已核验数值 JSON     │
+│ 输出：JSON 建议（必须过白名单） │           │ 校验：numeric_grounding   │
+└───────────────────────────────┘           └─────────────────────────┘
+```
+
+（**插座 A「意图→契约草案」**在宿主会话侧由 skill 指导完成，落地为 `spec.json` 后仍必须通过 `contract.validate` 确定性门禁。）
+
+### 为什么“闸门”和“自动修复”的界线这么画？
+自动修复必须同时满足三条：
+1. **只动纯求解器/几何续算参数**（`NELM/ALGO/AMIX/BMIX/AMIX_MAG/BMIX_MAG`，或弛豫未收敛时用 `CONTCAR` 续算），**不改物理哈密顿量**（ENCUT、ISMEAR/SIGMA、泛函、IVDW、U、POTCAR、k 网格一律不碰），因此 `physics_fingerprint` 不变，重算结果仍与原计划可比；
+2. **有硬上限**（默认最多 2 次 SCF 重试、2 次离子续算），且每次都落在**新的 attempt 目录**，旧证据完整保留；
+3. **协议核验类错误绝不自动重投**（U 不符、POTCAR 段序/变体不符、阶段不符 NSW、ENCUT/ISMEAR 不符）——这类错误重投一万次也是错的（024 v1 教训），立刻升闸门给人看精确 diff。
+
+必须人拍板的闸门（`gate`）分两类（**这是审查后加固的关键语义**）：
+
+- **常驻政策闸门**（`STANDING_GATE_KINDS`，同一 `contract_hash` 下获批一次即持续有效，防止重复打扰提交确认）：
+  - `submit_approval`（`auto_submit=False` 放行提交）、`non_mp_u`（非 MP 官方/未确认来源建议 U 放行）、`node_quarantine`（隔离节点如 `hzw` 放行）。
+- **一次性事件闸门**（每次失败铸造全新 `gate_id`，`CONSUME_GATE` 后立即落 `status="consumed"`，**绝不自动重放旧批准**，再失败必重新生成新闸门等人拍板）：
+  - `retry_exhausted`：SCF/离子修复预算耗尽（选项 `retry_once_more` / `abort`）；
+  - `protocol_violation`：OUTCAR 协议审计失败（选项 `retry_once_more` / `retry_collect`（仅重下产物） / `abort`）；
+  - `scheduler_failure`：OOM / 非零 ExitCode / Slurm 查不到作业号（选项 `retry_once_more` / `retry_collect` / `abort`）；
+  - `submit_failed`：sbatch/qsub 确定性拒绝或上传失败（**与 SSH 124 超时的认领重试严格区分**，只给 `retry_submit` 新 attempt / `abort`，绝不自动连发）；
+  - `collect_failed`：多次指数退避后仍未能回收 OUTCAR（只给 `retry_collect` **仅重下不重算** / `abort`，绝不把下载故障变成重算 VASP）；
+  - `input_invalid`：本地输入审计未过（用户确认 `approve` 后清空错误放行，或 `abort`）。
+- 另外提供显式主动终止接口 `Engine.abort_branches` / CLI `abort`（对仍 `running/submitted` 的分支锁外下发 `scancel`/`qdel`，不留孤儿作业）。
+- 置信度问题（`<0.1 eV` 间距、磁矩跳变、`>0.1` 弛豫静态能量偏移等）**不弹阻塞闸门**，而是在 `summary`/`report` 中给出 `ranking_confidence="low"` 和具体 `reasons` 如实呈现。
+
+---
+
+## 5. 核心数据契约
+
+### 5.1 `ProtocolContract`（`contract.py`）
+字段（全部为 JSON 可序列化基本类型）：
+- `name: str = "default"`、`scheme: str = "GGA"`（`GGA` 最低 ENCUT 520；`r2SCAN` 最低 ENCUT 680）
+- `align_mp: bool = False`（True 时强制 MP 赝势目录名、只允许 MP 校准的 8 元素氧化物/氟化物 U，且数值精确等于 MP 表）
+- `encut: int = 520`、`ismear: int = -5`、`sigma: float = 0.05`、`ediff: float = 1e-5`、`ivdw: Optional[int] = 11`
+- `potcar: dict[str,str]`（元素 → 目录名，如 `Na_pv`；为空时按 `MP_POTCAR` 默认表展开；禁止裸元素名用于 MP 表内要求后缀的元素）
+- `u_map: dict[str,float]`（元素 → U 值）、`u_source: str = "none"`（`mp_official` / `advisory` / `user_confirmed` / `none`）
+- `ldau_l: dict[str,int]`（可选覆盖 l 通道：d=2, f=3, 不加=-1；f 通道自动要求 `LMAXMIX=6`，否则 4）
+- `kpoints_grid: Optional[list[int]]`（如 `[5,5,1]`，Gamma 中心）或 `kpoint_density: float = 0.04`（MP 风格：MP 氧化物的 1000/atom 另可按 spec 传密度或显式 grid）
+- `ispin: int = 2`、`magmom: dict[str,float]`（元素 → μB，展开为 `N*mu`）
+- `extra_incar: dict`（**白名单仅限纯求解器旋钮** `NELM/NELMIN/NELMDL/ALGO/AMIX/BMIX/AMIX_MAG/BMIX_MAG/POTIM/NCORE/NSIM/MAXMIX`；所有物理键与 EDIFFG/NSW/LDAU 一律拒绝，且值经数值/枚举与换行/分号注入校验 —— 保证纯求解器参数不进物理指纹，也绝无注入面）
+
+关键方法：
+- `validate(species_order=None, anions=None) -> list[Finding]`
+- `u_vectors(species_order) -> dict`（长度恒等于 `len(species_order)`）
+- `physics_fingerprint() -> str`：sha256(canonical JSON)，包含 `scheme, align_mp, encut, ismear, sigma, ediff, ivdw, potcar, u_map, ldau_l, lmaxmix, kpoints_grid/kpoint_density, ispin, magmom`。**不含** `NELM/ALGO/AMIX/BMIX/...` 纯迭代参数——因此 SCF 阶梯重试的收敛能量依然合法可比！
+- `contract_hash` = `physics_fingerprint()`（审批与缓存都以它绑定）。
+
+### 5.2 `RunSpec`（JSON 文件）
+```json
+{
+  "project": "demo_cufemn",
+  "run_id": "o_vac_compare_v1",
+  "node": "bkzhang",
+  "ppn": 16,
+  "mem_gb": 16,
+  "auto_submit": true,
+  "contract": {
+    "name": "mp_gga_u", "scheme": "GGA", "align_mp": true,
+    "encut": 520, "ismear": -5, "sigma": 0.05, "ivdw": 11,
+    "u_map": {"Mn": 3.90}, "u_source": "mp_official",
+    "kpoints_grid": [5, 5, 1], "ispin": 2, "magmom": {"Mn": 5.0}
+  },
+  "budgets": {"max_scf_retries": 2, "max_ionic_resumes": 2, "max_parallel_jobs": 16},
+  "branches": [
+    {"id": "parent", "group": "vac", "stage": "relax", "want_static": true,
+     "coeff": -1.0, "poscar_path": "..."},
+    {"id": "O2", "group": "vac", "stage": "static", "want_static": false,
+     "coeff": 0.5, "poscar_path": "...", "is_reference": true},
+    {"id": "site_A", "group": "vac", "stage": "relax", "want_static": true,
+     "coeff": 1.0, "poscar_path": "..."}
+  ]
+}
+```
+约定：
+- 组内结果值默认取 `energy_sigma0`（`energy(sigma->0)`，与 024 口径一致；若缺失回退 TOTEN 并在报告标注 `energy_source="toten_fallback"`）。
+- 组能量 = `Σ coeff_i * E_i`（顶层 `group_modes: {"<group>": "mean"}` 可指定某组改为取均值）。
+- `want_static=True` 的弛豫分支：弛豫核验通过后自动生成 `<id>__static` 子分支（`NSW=0, IBRION=-1, ISIF=2, ISTART=0, ICHARG=2, LWAVE=.FALSE., LCHARG=.FALSE.`），`coeff` 与 `group` 继承父分支；**算组能量时若某槽位 `want_static=True`，结算强制取静态子分支能量，绝不回退使用其父弛豫能量**。
+
+### 5.3 账本与目录（已升级 v2，详见 §9；100% 在 `server/outputs/` 下）
+
+> 当前默认是 **目录布局 v2**（见 §9）：账本落 `outputs/<project>/tasks/<task_id>/runs/<run_id>/ledger.json`，分支收在 `work/<branch>/a<N>`；旧 `agent_runs/<run_id>/` 原位只读兼容。下面 v1 示意仅作历史结构对照。
+
+```text
+outputs/<project>/agent_runs/<run_id>/
+├── ledger.json               # {schema_version:1, run_id, project, spec_hash, contract_hash, revision, branch_order, branches, structures, gates, receipts}
+├── ledger.json.lock          # 跨进程排他锁（O_EXCL + token 校验 + 超时陈旧锁回收），read-modify-write 都在锁内
+├── wake_event.json           # run 循环退出时写入：{reason: "done"|"done_with_failures"|"human_gate"|"budget_walltime"|"stalled", gates, summary_groups, run_dir}
+├── summary.json              # synthesize 产出（默认 write=False 纯内存；显式 synthesize(write=True)/run 收尾落盘）
+├── report.md / comparison.csv / manifest.json
+└── <branch_id>/
+    ├── draft/                # 待提交候选输入草稿（INCAR/KPOINTS/POSCAR[/POTCAR]/job 脚本）
+    ├── a1/                   # attempt 1（不可变）：input/ + collected/（原子落位）+ evidence.json
+    ├── a2/                   # attempt 2：SCF 阶梯或离子续算/人工批准重投的全新独立目录
+    └── ...
+```
+- **动态路径解析**：每次从 `os.environ.get("MATCALC_OUTPUTS_DIR")` 或 `common.OUTPUTS_DIR` 读取，不写死 import 时常量（避开仓库已知的 monkeypatch 陷阱）。
+- 内容寻址缓存：`outputs/<project>/agent_core_cache.json`，键 `sha256(namespace(sim/real) | contract_hash | stage | want_static | poscar_sha256)`，值含 `outcar_path, outcar_sha256, evidence`；命中时重新读取该 `outcar_path` 复算 sha256 并重新跑 `audit_outcar` 通过后才允许 `reused`（绝不盲信缓存记录）。
+
+实现模块（`server/matcalc/agent_core/`）：`types.py`（Finding）、`contract.py`（契约/MP 表/物理指纹）、`inputs.py`（INCAR/KPOINTS/双族作业脚本）、`verify.py`（输入/脚本/OUTCAR/数值接地核验）、`policy.py`（纯函数决策/SCF 阶梯/闸门）、`ledger.py`（文件锁+CAS+回滚账本）、`cache.py`（内容寻址缓存）、`backends.py`（`SshBackend` / `SimulatedBackend`）、`engine.py`（四拍编排/静态扇出/合成/`run_loop`）、`sockets.py`（LLM 异常归因与总结插座）、`cli.py` + `__main__.py` + 仓库 `scripts/agent_core.py`。
+
+---
+
+## 6. 与既有模块的复用关系
+
+- 复用：`clusters.load_clusters` / `get_node` / `local_potcar_lib`、`remote.ssh_prefix_for_node` / `remote.scp` 前缀与 `_run` 超时执行、`structures._to_vasp5_poscar`（保证 POSCAR VASP5 物种行不错位）、`vasp_inputs._check_stage_consistency`、`vault_note.save_result_note`（candidate 片段）。
+- 不调用 `jobs.submit_only` 做 Slurm 提交（它是 Torque 专用且目录规则会撞名）；在 `agent_core/backends.py` 实现支持 **Torque/PBS + Slurm 双族**的幂等提交器，SSH/SCP 前缀仍委托 `remote.py` 单点。
+- 不动 `workflows.py` 的 `state.json`，也不用猴子补丁注册 `_STEP_HANDLERS`（避免 024 自定义 handler 重启即丢的旧病）。
+
+---
+
+## 7. 验收标准
+
+1. 离线单元与集成测试覆盖（`tests/test_agent_core_*.py`）：
+   - MP U 精确表、非 MP U 拦截/闸门、f 元素 `LMAXMIX=6`、LDAU 向量长度恒等、禁止 `extra_incar` 塞 LDAU 向量；
+   - POTCAR 后缀表（`Na_pv`/`Yb_3`/`Bi` 规则）、POTCAR TITEL 序不符拦截；
+   - INCAR 骗人但 OUTCAR 真实展宽/U 不符 → OUTCAR 审计报错且进入 `protocol_violation` 闸门、不自动重投；
+   - SCF 不收敛 → 自动走 `NELM=240` → 混合阶梯 → 收敛，且两次尝试在独立 attempt 目录、远端 `prev`/历史保留；
+   - 弛豫收敛自动派生静态子任务，组能量强制采用静态能量而非弛豫能量；
+   - 重复 `(contract_hash, poscar_sha256)` 分支命中内容缓存不重复提交；
+   - 提交模拟“SSH 超时但远端已接单” → 下轮认领已有 `job_id` 而不重复提交；
+   - 闸门挂起 → `run` 写 `wake_event.json` 退出 → `approve` 后恢复跑通；过期闸门（`contract_hash` 已变）拒绝批准；
+   - 并发写同一 ledger 触发 CAS 冲突而不覆盖；
+   - `numeric_grounding_check` 放过正确舍入值、抓住编造能量值；
+   - Slurm 脚本缺 `--mem` 检查、`hzw` 隔离拦截、Torque 必须带 `-machinefile $PBS_NODEFILE`。
+2. `pytest tests -q` 全量通过；`tests/test_registry.py` 保持 **63**；`smoke_local.ps1` PASS；`ruff check` 通过；git 无 `outputs/` / `potcars/` / `clusters.json` 泄漏。
+
+---
+
+## 8. 对抗性独立审查后的加固记录（2026-12-25）
+
+初版通过 40 项测试后，由全新上下文独立审查子代理做对抗性源码审计，提出 12 条问题；我们先用 **14 个 Prove-It 回归测试（`tests/test_agent_core_review_fixes.py`）全部跑出 RED** 证明漏洞真实存在，再逐条修复至全绿。其中第 11 条子项「Torque `GONE`」经权衡保留原设计（Torque 默认无 `sacct` 记账，离队后只能拉 OUTCAR 用 `General timing` 终审；Slurm 则改为 `NOT_FOUND_IN_SCHEDULER` 交人工判断，不盲当完成）。
+
+关键加固点：
+1. **事件闸门一次性消费**：修复「批准后再次失败被旧 `approved` 记录自动续批」无限重投漏洞；消费后状态落 `consumed`，`approve` 拒绝二次消费；缺 CONTCAR 的离子耗尽分支只重新回收文件、绝不空自增预算。
+2. **提交失败严格分类**：`SUBMIT_TIMEOUT_124`/连接不确定最多认领重试 5 次后进 `submit_failed` 闸门；`sbatch` 确定性拒绝（分区/POTCAR/权限等）**第一次就进 `submit_failed` 闸门**，零重投风暴。
+3. **三层并发与原子性防护**：
+   - run 级 OS `advance.lock` 推进互斥（并发 `tick` 直接返回 `busy` 不执行；`approve` 用独立短锁不被阻塞）；
+   - 账本锁改为 **OS 内核级锁**（`msvcrt.locking` / `fcntl.flock`），进程被强杀内核立即放锁，永不 `unlink` 锁文件（根除陈旧锁 TOCTOU 与 inode 重建竞态），`edit` 保留 CAS 与异常回滚；
+   - `_submit_branch` 在 `led.edit()` 内二次重检 `status`/`attempt` 后才分配新 attempt；`draft/` 原子目录交换；远端提交脚本 `mkdir .submit_lock` 原子锁 + `.job_id.tmp.$$` + `squeue` 与 **`sacct` 双通道认领**（已在 WSL 真实 bash 中用桩命令实测首发 `SUBMITTED` → 重跑 `EXISTING` → 丢 `.job_id` 且离队后 `sacct ADOPTED`，全程 `sbatch` 只执行 1 次）。
+4. **指纹与可比性**：`extra_incar` 白名单仅纯求解器键；`ldau_l` 生效覆盖与 f 体系 `LMAXMIX` 纳入 `physics_fingerprint`；`spec_hash` 纳入完整 `contract.to_dict()` 并拒绝未知顶层 spec 键。
+5. **MP U 与赝势完整性**：`align_mp=True` 氧化物/氟化物强制**该体系所有 MP 8 元素给齐官方 U**（抓 `MnFe2O4` 漏 Fe 与 `Fe2O3` 空 `u_map`），非氧化物（如 `FeSO4`）禁加 MP U，`u_map` 不得含结构外元素；MP 有后缀赝势禁止用裸元素目录名；`potcar` 变体审计默认逐位核对。
+6. **f 电子规则**：f 元素非零 U 默认 `LDAUL=3`（不再默认 d=2），非零 U 配 `ldau_l=-1` 报错，含 f 元素体系统一 `LMAXMIX=6`（无 U 也写）。
+7. **OUTCAR 解析强化**：只按最后一个 `Iteration` 段判电子收敛；解析 `LDAUL` 并核通道；`LDAUU` 兼容 Fortran 数字续行折行；按物种位置全量比对 U（多给未约定元素的 U 同样报错）；`NSW` 支持负值（`NSW=-1` 合法弛豫、static 报错）；OUTCAR 缺 TITEL/关键标量标 `OUTCAR_FIELDS_INCOMPLETE`（缓存复用拒绝命中）。
+8. **路径与数值注入**：`project/run_id/branch_id` 统一严格 ASCII 安全白名单（拒绝 `$`、反引号、`;`、空格、Windows 保留名等）；`_sh_path` 拒绝 `~user`；scp 远端目录白名单字符；INCAR 值拒绝换行/分号/注释符；socket 参数补丁键值同验；异常包硬封顶且恒为合法 JSON；接地校验对紧跟 `eV/meV` 的数字不豁免年份。
+9. **收集退避与只重下**：`collect` 失败单次 `tick` 只试一次并按 30s→60s→120s 指数退避，超限升 `collect_failed` 只给 `retry_collect`（写入新的 `collected_r<K>` 目录不覆盖旧文件，**绝不重算 VASP**）；真实集群 `run_loop` 强制最小 5s 轮询间隔；异常兜底写 `wake_event.json(reason="error")`；支持 `abort_branches` 锁外取消在跑作业。
+
+---
+
+## 9. 目录布局 v2 与重复测试治理（2026-12-27）
+
+> 起因（用户反馈）：「同一个任务的重复测试会把目录弄得很乱，重新设计一下任务的目录结构，不管是本地的还是远程的」。
+
+### 9.1 从第一性原理拆清四种「重复」
+
+| 场景 | 在目录里的正确层级 | 绝不应当 |
+|---|---|---|
+| 同一个科研问题改了参数/重测一次（如改 k 点、换节点、换提交时段） | 同一「任务家」下的一个新**批次** `runs/r00K` | 每个测试新建一个顶层项目或靠 mtime 猜最新 |
+| 一次测试内部的 SCF/离子自动重试或人工批准重投 | 分支内的新 **attempt** `work/<branch>/a<N>`（不可变） | 新建一个顶层 run，或覆盖上一次失败的现场 |
+| 重复测试里**没变化的分支**（结构+物理契约完全一致） | **内容寻址缓存直接复用** `status="reused"`，卡上写明 `reused_from`，零新计算 | 每次都重新提交远端作业、重复下载一遍 |
+| 想清理不再需要的历史测试批次 | `agent_trash/` / 远端 `_trash/` **回收站（`mv` 移入）** | 直接 `rm -rf` 目录（可能删掉在跑作业文件） |
+
+### 9.2 本地与远程完全镜像的目录树
+
+本地（根 = `server/outputs/<project>/`，或环境变量 `MATCALC_OUTPUTS_DIR` 指定根）：
+
+```text
+<outputs>/<project>/
+├── tasks/<task_id>/                         # 一个科研问题一个稳定「任务家」
+│   ├── task.json                            # 任务身份卡：标题、批次记录、next_run_seq
+│   ├── CURRENT.json                         # {current_run: "r003", latest_verified_run: "r002"}（原子写，Windows 无需软链权限）
+│   └── runs/
+│       ├── r001/                            # 第 1 次测试（人类可读序号，可附 run_label）
+│       │   ├── ledger.json                  # 事务账本（唯一运行真相）
+│       │   ├── summary.json / report.md / comparison.csv / manifest.json / wake_event.json
+│       │   └── work/                        # ★ run 根目录只有报告/账本 + 唯一子目录 work/
+│       │       └── <branch_id>/
+│       │           ├── branch_result.json   # ★ 一张卡写清：采用了哪个 attempt、能量、OUTCAR 路径、是否复用
+│       │           ├── a1/                  # attempt 1：input/ + collected/ + evidence_r0.json
+│       │           └── a2/                  # attempt 2（仅重试时出现，不覆盖 a1）
+│       └── r002/ ...                        # 第 2 次测试……
+└── agent_trash/<task_id>/<run_id>__<ts>/    # ★ 清理出去的批次统一在这里（不在 tasks/ 里，可恢复）
+```
+
+远程（根 = `<workroot>/matcalc_agent`，可用节点配置 `agent_remote_root` 或 `spec` 节点覆盖）：
+
+```text
+<remote_base>/<project>/
+├── tasks/<task_id>/
+│   ├── latest -> runs/r003                  # ★ Linux 软链（best-effort），登集群直接 cd latest
+│   ├── latest_verified -> runs/r002         # 最近全部核验通过批次软链
+│   ├── CURRENT.json                         # 文本指针（ln 不可用时照样可读）
+│   └── runs/<run_id>/work/<branch>/a<N>/    # ★ 与本地相对路径**逐字一致**（无路径翻译心智负担）
+└── _trash/<task_id>/<run_id>.<ts>/          # 远端清理同样用 mv 移入 _trash，绝不 rm -rf
+```
+
+- `run_id` 规则：显式给 `run_id`（如 `v1_baseline`）则用它，且先验 `spec_hash` 通过才允许幂等命中（失败绝不污染 `CURRENT.json`）；不给了则**在任务锁内顺序分配 `r001, r002, ...`**（永远不会同名冲突或互相覆盖）。
+- `task_id` 规则：显式给 `task_id` 优先；未给时若所有分支同属一个非 `default` 的 `group` 则用该 `group`，否则用 `project`。
+- 旧 v1 目录（`agent_runs/<run_id>/`）原样保留原位可读、可进 `list_runs` / `plan_cleanup`（标 `layout: "v1"`），不强制搬迁。
+
+### 9.3 查看与清理命令（安全默认）
+
+```powershell
+# 只读清单：任务家概况 / 某任务全部测试批次（含 label、状态、各组数值、大小、是否 current/latest_verified）
+python scripts/agent_core.py tasks --project <P>
+python scripts/agent_core.py runs --project <P> --task <T>
+
+# 只读清理计划（不加 --apply 绝不改动任何文件）：列出候选与每个被保护批次的原因
+python scripts/agent_core.py cleanup --project <P> --task <T> --keep-last 3 --min-age-hours 12
+
+# 执行清理：本地+远端都移入回收站（远端动之前先查调度器确认无活跃作业）
+python scripts/agent_core.py cleanup --project <P> --task <T> --keep-last 3 --apply
+python scripts/agent_core.py cleanup --project <P> --task <T> --keep-last 3 --remote --apply
+
+# 或只瘦身（删 WAVECAR/CHGCAR 重文件，保留全部 OUTCAR/输入/报告/账本）
+python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --remote --apply
+```
+
+**不可清理保护线（计划与执行时双重校验）**：`current_run`、`latest_verified_run`、`pinned`、`keep_last` 内批次、创建未满 `min_age_hours` 的批次、账本含任何未终结分支（`planned/inputs_ready/submitting/submitted/running/ready_collect/waiting_human/audited`）的批次，一律留在 `kept` 并给出具体原因；远端只要 `poll_jobs` 查到仍有活跃作业，**本地账本也一并保留**以免失联孤儿作业。

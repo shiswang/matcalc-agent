@@ -1,0 +1,190 @@
+"""确定性输入与作业脚本生成（纯文本进文本出，不生成随机时间戳目录）。
+
+- INCAR 键先汇总成有序 dict 再统一渲染，杜绝同名键重复追加导致 VASP 前后歧义；
+- extra_incar 与 overrides 一律走白名单 + 值校验（禁止换行/分号注入物理键）。
+"""
+from __future__ import annotations
+
+import math
+from typing import Any, Optional
+
+try:
+    from .contract import ALLOWED_SOLVER_TAGS, ProtocolContract, validate_solver_value
+except ImportError:  # pragma: no cover
+    from matcalc.agent_core.contract import ALLOWED_SOLVER_TAGS, ProtocolContract, validate_solver_value
+
+ALLOWED_RENDER_OVERRIDES = set(ALLOWED_SOLVER_TAGS)
+
+
+def _fmt_val(v: Any) -> str:
+    if isinstance(v, bool):
+        return ".TRUE." if v else ".FALSE."
+    if isinstance(v, float):
+        return f"{v:g}"
+    s = str(v)
+    if any(ch in s for ch in ("\r", "\n", ";", "#", "!")):
+        raise ValueError(f"INCAR 值含换行/分号/注释符，拒绝注入: {s!r}")
+    return s
+
+
+def _expand_magmom(contract: ProtocolContract, species_order: list[str],
+                   counts: Optional[list[int]] = None) -> Optional[str]:
+    if not contract.magmom:
+        return None
+    parts: list[str] = []
+    for i, el in enumerate(species_order):
+        n = int(counts[i]) if counts and i < len(counts) else 1
+        mu = float(contract.magmom.get(el, 0.6))
+        parts.append(f"{n}*{mu:g}")
+    return " ".join(parts)
+
+
+def render_incar(contract: ProtocolContract, species_order: list[str], stage: str,
+                 overrides: Optional[dict[str, Any]] = None,
+                 counts: Optional[list[int]] = None) -> str:
+    """由契约生成单文件 INCAR 文本；overrides 仅限白名单求解器参数且值合法。"""
+    if stage not in ("relax", "static"):
+        raise ValueError(f"stage 须为 relax 或 static，收到 {stage!r}")
+
+    d: dict[str, Any] = {
+        "SYSTEM": f"AgentCore {contract.name} {' '.join(species_order)}",
+        "ENCUT": int(contract.encut),
+        "PREC": "Accurate",
+        "EDIFF": contract.ediff,
+        "LREAL": ".FALSE.",
+    }
+    if stage == "relax":
+        d.update({"NSW": 200, "IBRION": 2, "ISIF": 3, "EDIFFG": -0.02, "ISTART": 0, "ICHARG": 2})
+    else:
+        d.update({
+            "NSW": 0, "IBRION": -1, "ISIF": 2, "ISTART": 0, "ICHARG": 2,
+            "LWAVE": ".FALSE.", "LCHARG": ".FALSE.",
+        })
+    d.update({
+        "ISPIN": int(contract.ispin),
+        "ISMEAR": int(contract.ismear),
+        "SIGMA": float(contract.sigma),
+    })
+    if contract.ivdw is not None:
+        d["IVDW"] = int(contract.ivdw)
+
+    mm = _expand_magmom(contract, species_order, counts)
+    if mm is not None:
+        d["MAGMOM"] = mm
+
+    uv = contract.u_vectors(species_order)
+    if uv["LDAU"] == ".TRUE.":
+        d["LDAU"] = ".TRUE."
+        d["LDAUTYPE"] = uv["LDAUTYPE"]
+        d["LDAUL"] = " ".join(str(int(x)) for x in uv["LDAUL"])
+        d["LDAUU"] = " ".join(f"{float(x):.2f}" for x in uv["LDAUU"])
+        d["LDAUJ"] = " ".join(f"{float(x):.2f}" for x in uv["LDAUJ"])
+    if uv["LDAU"] == ".TRUE." or uv["LMAXMIX"] == 6:
+        d["LMAXMIX"] = uv["LMAXMIX"]
+
+    for k, v in (contract.extra_incar or {}).items():
+        uk = str(k).upper()
+        d[uk] = validate_solver_value(uk, v)
+
+    for k, v in (overrides or {}).items():
+        uk = str(k).upper()
+        d[uk] = validate_solver_value(uk, v)
+
+    lines = [f"{k} = {_fmt_val(v)}" for k, v in d.items()]
+    return "\n".join(lines) + "\n"
+
+
+def render_kpoints(contract: ProtocolContract, poscar_text: str = "", stage: str = "relax") -> str:
+    """显式 Gamma 网格优先；否则按晶格长度与倒空间密度估算 Monkhorst-Pack 网格。"""
+    if contract.kpoints_grid:
+        g = [int(x) for x in contract.kpoints_grid]
+        return f"Automatic Gamma k-mesh\n0\nGamma\n{g[0]} {g[1]} {g[2]}\n0 0 0\n"
+    try:
+        from pymatgen.io.vasp import Poscar
+        lengths = Poscar.from_str(poscar_text).structure.lattice.abc
+    except Exception:  # noqa: BLE001
+        lengths = None
+    if lengths:
+        density = float(contract.kpoint_density)
+        grid = [max(1, int(math.ceil(2.0 * math.pi / (density * L)))) for L in lengths]
+    else:
+        grid = [3, 3, 3]
+    return f"Automatic MP k-mesh\n0\nMonkhorst-Pack\n{grid[0]} {grid[1]} {grid[2]}\n0 0 0\n"
+
+
+def node_needs_ld_library(node_cfg: dict[str, Any]) -> bool:
+    """节点配置/备注提示必须补 LD_LIBRARY_PATH（如 Slurm 节点缺新 libstdc++）。"""
+    if node_cfg.get("require_ld_library") is True or node_cfg.get("ld_library_prepend"):
+        return True
+    blob = "\n".join(str(x) for x in (node_cfg.get("notes") or [])) + "\n" + str(node_cfg.get("vasp_setup", ""))
+    return ("LD_LIBRARY_PATH" in blob and ("SIGSEGV" in blob or "libstdc++" in blob))
+
+
+def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
+                      mem_gb: Optional[int] = None,
+                      potcar_remote_lines: Optional[list[str]] = None,
+                      require_ld_library: bool = False,
+                      use_vasp6: bool = False) -> str:
+    """按集群调度族生成作业脚本（Slurm 必带显式 --mem；Torque 必带 machinefile）。"""
+    scheduler = str(node_cfg.get("scheduler", "slurm")).lower()
+    exe = (node_cfg.get("vasp6_exe") if use_vasp6 and node_cfg.get("vasp6_exe") else None) or node_cfg.get("vasp_exe", "vasp_std")
+    setup = node_cfg.get("vasp_setup", "")
+    if use_vasp6 and node_cfg.get("vasp6_setup"):
+        setup = node_cfg["vasp6_setup"]
+    max_ppn = int(node_cfg.get("max_ppn", 64))
+    nproc = max(1, min(int(ppn), max_ppn))
+    remote_lines = list(potcar_remote_lines or [])
+    lib_prepend = node_cfg.get("ld_library_prepend") or "$HOME/.conda/envs/casm/lib"
+
+    if scheduler == "torque":
+        mpirun = (node_cfg.get("vasp6_mpirun") if use_vasp6 and node_cfg.get("vasp6_mpirun") else None) or "mpirun"
+        lines = [
+            "#!/bin/bash",
+            f"#PBS -q {node_cfg.get('queue', '')}".rstrip(),
+            f"#PBS -N {job_name}",
+            f"#PBS -l nodes=1:ppn={nproc}",
+            "#PBS -l walltime=99:00:00",
+            "#PBS -j oe",
+            "",
+            "cd $PBS_O_WORKDIR",
+        ]
+        if setup:
+            lines.append(setup)
+        if use_vasp6 and node_cfg.get("vasp6_exe"):
+            lines.append("export MKL_ENABLE_INSTRUCTIONS=AVX2")
+            lines.append("export MKL_CBWR=AUTO")
+        lines.extend(remote_lines)
+        lines += [
+            "NP=$(cat $PBS_NODEFILE | wc -l)",
+            'echo "started $(date) NP=$NP"',
+            f"{mpirun} -np $NP -machinefile $PBS_NODEFILE {exe} > vasp.out 2>&1",
+            'echo "finished $(date)"',
+            "",
+        ]
+        return "\n".join(lines)
+
+    lines = [
+        "#!/bin/bash",
+        f"#SBATCH -J {job_name}",
+        f"#SBATCH -p {node_cfg.get('queue', '')}".rstrip(),
+    ]
+    if node_cfg.get("account"):
+        lines.append(f"#SBATCH -A {node_cfg['account']}")
+    lines += [
+        "#SBATCH -N 1",
+        f"#SBATCH -n {nproc}",
+        f"#SBATCH --mem={int(mem_gb)}G" if mem_gb else "#SBATCH --mem=16G",
+        "#SBATCH --time=48:00:00",
+        "#SBATCH -o scheduler-%j.out",
+        "#SBATCH -e scheduler-%j.err",
+        "set -eo pipefail",
+        'cd "$SLURM_SUBMIT_DIR"',
+    ]
+    if setup:
+        lines.append(setup)
+    if require_ld_library or node_needs_ld_library(node_cfg):
+        lines.append(f"export LD_LIBRARY_PATH={lib_prepend}:$LD_LIBRARY_PATH")
+    lines += ["export OMP_NUM_THREADS=1", "export MKL_NUM_THREADS=1"]
+    lines.extend(remote_lines)
+    lines.append(f"mpirun -np \"$SLURM_NTASKS\" {exe} > vasp.out 2>&1")
+    return "\n".join(lines) + "\n"

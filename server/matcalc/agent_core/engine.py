@@ -1,0 +1,1464 @@
+"""Engine：AgentCore 四拍闭环引擎（Sense → Verify → Decide → Act）。
+
+铁律：
+- status / plan 纯本地只读（不碰网络、不改盘、不创建目录）；
+- run 级 advance.lock 推进互斥：同一时刻只有一个进程推进该 run（approve 不受影响）；
+- 常驻政策闸门持续有效；一次性事件闸门每次唯一 ID、消费即落 consumed，绝不自动重放；
+- 每次提交分配不可变 attempt N（锁内重检状态与 attempt），独立目录 a<N>/，绝不在同一目录起两个 VASP；
+- 弛豫收敛且 want_static=True 时自动派生静态子任务，组能量强制只用静态能量。
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import math
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+try:
+    from .backends import SshBackend, make_job_name, remote_attempt_path
+    from .cache import CacheIndex, cache_key
+    from .contract import ProtocolContract
+    from .inputs import (
+        ALLOWED_RENDER_OVERRIDES,
+        node_needs_ld_library,
+        render_incar,
+        render_job_script,
+        render_kpoints,
+    )
+    from .layout import allocate_run, is_v2_run_dir, update_current_pointers
+    from .ledger import RunLedger, _atomic_write_json, safe_component
+    from .policy import (
+        DEFAULT_BUDGETS,
+        MAX_SUBMIT_UNCONFIRMED,
+        STANDING_GATE_KINDS,
+        apply_gate_choice,
+        approve_gate_record,
+        build_gate,
+        classify_outcar_failure,
+        decide_next,
+        make_gate_id,
+    )
+    from .types import Finding
+    from .verify import audit_input_set, audit_outcar, parse_outcar
+except ImportError:  # pragma: no cover
+    from matcalc.agent_core.backends import SshBackend, make_job_name, remote_attempt_path
+    from matcalc.agent_core.cache import CacheIndex, cache_key
+    from matcalc.agent_core.contract import ProtocolContract
+    from matcalc.agent_core.inputs import (
+        ALLOWED_RENDER_OVERRIDES,
+        node_needs_ld_library,
+        render_incar,
+        render_job_script,
+        render_kpoints,
+    )
+    from matcalc.agent_core.layout import allocate_run, is_v2_run_dir, update_current_pointers
+    from matcalc.agent_core.ledger import RunLedger, _atomic_write_json, safe_component
+    from matcalc.agent_core.policy import (
+        DEFAULT_BUDGETS,
+        MAX_SUBMIT_UNCONFIRMED,
+        STANDING_GATE_KINDS,
+        apply_gate_choice,
+        approve_gate_record,
+        build_gate,
+        classify_outcar_failure,
+        decide_next,
+        make_gate_id,
+    )
+    from matcalc.agent_core.types import Finding
+    from matcalc.agent_core.verify import audit_input_set, audit_outcar, parse_outcar
+
+
+ALLOWED_SPEC_TOP_KEYS = {
+    "project", "run_id", "node", "ppn", "mem_gb", "auto_submit",
+    "contract", "budgets", "group_modes", "branches",
+    "task_id", "task", "label", "pinned", "title",
+}
+
+
+class SpecValidationError(ValueError):
+    def __init__(self, errors: list[dict[str, Any]]):
+        self.errors = errors
+        super().__init__("RunSpec 契约校验未通过: " + "; ".join(e.get("code", "?") for e in errors))
+
+
+class _Rollback(Exception):
+    def __init__(self, payload: Any):
+        super().__init__("rollback")
+        self.payload = payload
+
+
+def _sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def _sha256_file(p: Path) -> str:
+    return _sha256_bytes(p.read_bytes())
+
+
+def _canonical_poscar_and_meta(poscar_text: Optional[str] = None, poscar_path: Optional[str] = None) -> tuple[str, str, list[str], list[int]]:
+    from pymatgen.io.vasp import Poscar
+
+    if poscar_text:
+        raw = poscar_text
+    elif poscar_path:
+        raw = Path(poscar_path).read_text(encoding="utf-8", errors="replace")
+    else:
+        raise ValueError("分支必须提供 poscar_text 或 poscar_path")
+    first = raw.splitlines()[0] if raw.splitlines() else ""
+    if "占位" in first or "placeholder" in first.lower():
+        raise ValueError("POSCAR 首行含占位标记，拒绝作为真实计算结构")
+    st = Poscar.from_str(raw).structure
+    try:
+        from ..structures import _to_vasp5_poscar
+    except ImportError:  # pragma: no cover
+        from matcalc.structures import _to_vasp5_poscar
+    canon = _to_vasp5_poscar(st)
+    lines = canon.splitlines()
+    species_order = lines[5].split()
+    counts = [int(x) for x in lines[6].split()]
+    return canon, _sha256_bytes(canon.encode("utf-8")), species_order, counts
+
+
+def _anions_of(species_order: list[str]) -> list[str]:
+    # 氧化物/氟化物之外的非金属阴离子指标（硫化物 S、氮化物 N、卤化物 Cl/Se/Br/I 等）
+    return [e for e in species_order if e in {"O", "F", "S", "N", "Cl", "Se", "Br", "I"}]
+
+
+def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
+    """纯离线规格校验（不读 clusters.json、不写文件、不发网络）。"""
+    if not isinstance(spec, dict):
+        raise ValueError("spec 须为 JSON object")
+    unknown_top = sorted(set(spec) - ALLOWED_SPEC_TOP_KEYS)
+    if unknown_top:
+        raise ValueError(f"spec 含未知顶层字段（拒绝拼写错误被静默忽略）: {', '.join(unknown_top)}")
+    project = safe_component(str(spec.get("project") or "").strip(), "project")
+    contract = ProtocolContract.from_dict(spec.get("contract") or {})
+    contract_hash = contract.physics_fingerprint()
+    raw_branches = spec.get("branches") or []
+    if not isinstance(raw_branches, list) or not raw_branches:
+        raise ValueError("spec.branches 须为非空列表")
+
+    seen_ids: set[str] = set()
+    norm_branches: list[dict[str, Any]] = []
+    structures: dict[str, str] = {}
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    for rb in raw_branches:
+        if not isinstance(rb, dict):
+            raise ValueError("spec.branches 每项须为对象")
+        bid = safe_component(str(rb.get("id") or "").strip(), "branch_id")
+        if bid in seen_ids:
+            raise ValueError(f"重复的 branch id: {bid}")
+        seen_ids.add(bid)
+
+        stage = str(rb.get("stage", "relax"))
+        if stage not in ("relax", "static"):
+            raise ValueError(f"分支 {bid} stage 须为 relax 或 static，收到 {stage!r}")
+        want_static = bool(rb.get("want_static", stage == "relax"))
+        try:
+            canon, pos_sha, species_order, counts = _canonical_poscar_and_meta(
+                poscar_text=rb.get("poscar_text"), poscar_path=rb.get("poscar_path"),
+            )
+        except Exception as e:  # noqa: BLE001
+            errors.append({"code": "POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
+            continue
+        findings = contract.validate(species_order=species_order, anions=_anions_of(species_order))
+        for f in findings:
+            if f.severity == "error":
+                errors.append({**f.to_dict(), "branch_id": bid})
+            elif f.severity == "warn":
+                warnings.append({**f.to_dict(), "branch_id": bid})
+        structures[pos_sha] = canon
+        norm_branches.append({
+            "id": bid, "group": str(rb.get("group") or "default"),
+            "stage": stage, "want_static": want_static,
+            "coeff": float(rb.get("coeff", 1.0)),
+            "is_reference": bool(rb.get("is_reference", False)),
+            "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
+            "species_order": species_order, "counts": counts,
+            "existing_outcar": str(rb["existing_outcar"]) if rb.get("existing_outcar") else None,
+            "use_cache": bool(rb.get("use_cache", True)),
+        })
+
+    node = str(spec.get("node") or "master")
+    ppn = max(1, int(spec.get("ppn", 16)))
+    mem_gb = int(spec.get("mem_gb") or max(16, math.ceil(ppn * 1.0)))
+    budgets = {**DEFAULT_BUDGETS, **dict(spec.get("budgets") or {})}
+    raw_tid = spec.get("task_id") or spec.get("task")
+    task_id = safe_component(str(raw_tid), "task_id") if raw_tid else None
+    return {
+        "project": project, "node": node, "ppn": ppn, "mem_gb": mem_gb,
+        "auto_submit": bool(spec.get("auto_submit", False)),
+        "budgets": budgets, "group_modes": dict(spec.get("group_modes") or {}),
+        "contract": contract, "contract_hash": contract_hash,
+        "norm_branches": norm_branches, "structures": structures,
+        "errors": errors, "warnings": warnings,
+        "task_id": task_id, "label": str(spec.get("label") or "")[:80],
+        "pinned": bool(spec.get("pinned", False)), "title": spec.get("title"),
+    }
+
+
+def _branch_sig(b: dict[str, Any]) -> tuple:
+    """用于判断一次动作是否带来真实状态推进的签名（计数抖动不算推进）。"""
+    return (
+        b.get("status"), int(b.get("attempt", 0)), b.get("job_id"),
+        b.get("gate_id"), b.get("static_child_id"),
+        int(b.get("scf_retries", 0)), int(b.get("ionic_resumes", 0)),
+    )
+
+
+def _is_uncertain_submit(msg: str) -> bool:
+    return any(k in msg for k in ("SUBMIT_TIMEOUT_124", "SUBMIT_TRANSPORT_UNCERTAIN", "Connection timed out", "Connection reset"))
+
+
+class Engine:
+    def __init__(self, backend: Any = None):
+        self.backend = backend if backend is not None else SshBackend()
+
+    # ─────────────────── 初始化与只读查询 ───────────────────
+
+    def init_run(self, spec: dict[str, Any]) -> dict[str, Any]:
+        v = validate_spec_dict(spec)
+        if v["errors"]:
+            raise SpecValidationError(v["errors"])
+        project, node, ppn, mem_gb = v["project"], v["node"], v["ppn"], v["mem_gb"]
+        budgets, contract, contract_hash = v["budgets"], v["contract"], v["contract_hash"]
+        norm_branches, structures, init_warnings = v["norm_branches"], v["structures"], v["warnings"]
+
+        # spec_hash 纳入完整 contract.to_dict()（即使只改求解器 NELM 也不能静默复用旧 run_id）
+        canon_spec_for_hash = {
+            "project": project, "node": node, "ppn": ppn, "mem_gb": mem_gb,
+            "auto_submit": v["auto_submit"],
+            "budgets": budgets, "contract": contract.to_dict(),
+            "group_modes": v["group_modes"], "branches": norm_branches,
+        }
+        spec_hash = _sha256_bytes(json.dumps(canon_spec_for_hash, ensure_ascii=True, sort_keys=True).encode("utf-8"))
+
+        # 任务家 task_id：显式指定优先；未指定时按唯一非 default group 名或 project 聚族
+        groups_present = sorted({nb["group"] for nb in norm_branches})
+        default_task = groups_present[0] if (len(groups_present) == 1 and groups_present[0] != "default") else project
+        task_id = v["task_id"] or default_task
+        explicit_rid = spec.get("run_id")
+
+        try:
+            node_cfg = self.backend.node_cfg(node)
+        except Exception:  # noqa: BLE001
+            node_cfg = {"scheduler": "slurm", "max_ppn": 64}
+        node_policy = {
+            "scheduler": str(node_cfg.get("scheduler", "slurm")),
+            "max_ppn": int(node_cfg.get("max_ppn", 64)),
+            "vasp_quarantined": bool(node_cfg.get("vasp_quarantined", False)),
+        }
+
+        b_map: dict[str, Any] = {}
+        b_order: list[str] = []
+        for nb in norm_branches:
+            b_map[nb["id"]] = {
+                **nb, "overrides": {}, "attempt": 0, "status": "planned",
+                "static_child_id": None, "static_child_spawned": False, "parent_id": None,
+                "energy_for_group": not (nb["stage"] == "relax" and nb["want_static"]),
+                "scf_retries": 0, "ionic_resumes": 0,
+                "extra_scf_budget": 0, "extra_ionic_budget": 0,
+                "gate_seq": 0, "collect_attempts": 0, "recollect_seq": 0,
+            }
+            b_order.append(nb["id"])
+
+        if explicit_rid:
+            pre_rid = safe_component(str(explicit_rid), "run_id")
+            pre_led = RunLedger(project, pre_rid, task_id=task_id)
+            if pre_led.exists():
+                # 幂等命中已有 run 时先验契约与 spec_hash，失败绝不动 CURRENT 指针
+                existing = pre_led.load()
+                if existing.get("contract_hash") != contract_hash:
+                    raise ValueError(f"run_id '{pre_rid}' 已存在且物理契约哈希不同，拒绝混算；请省略 run_id 自动分配新批次")
+                if existing.get("spec_hash") != spec_hash:
+                    raise ValueError(f"run_id '{pre_rid}' 已存在但任务定义 spec_hash 不同，拒绝覆盖；如需重测请省略 run_id 或换 run_id")
+                allocate_run(project, task_id, run_id=pre_rid, label=v["label"], title=v["title"])
+                return existing
+            run_id, _, task_id = allocate_run(project, task_id, run_id=pre_rid, label=v["label"], title=v["title"])
+        else:
+            run_id, _, task_id = allocate_run(project, task_id, run_id=None, label=v["label"], title=v["title"])
+        led = RunLedger(project, run_id, task_id=task_id)
+
+        initial = {
+            "schema_version": 1, "dir_layout_version": 2, "project": project, "run_id": run_id,
+            "task_id": task_id, "run_label": v["label"], "pinned": v["pinned"],
+            "node": node, "ppn": ppn, "mem_gb": mem_gb,
+            "auto_submit": v["auto_submit"],
+            "budgets": budgets, "group_modes": v["group_modes"],
+            "contract": contract.to_dict(), "contract_hash": contract_hash,
+            "spec_hash": spec_hash, "node_policy": node_policy,
+            "status": "running", "branches": b_map, "branch_order": b_order,
+            "structures": structures, "gates": {}, "receipts": [],
+            "init_warnings": init_warnings,
+            "simulated": bool(getattr(self.backend, "is_simulated", False)),
+        }
+        created = led.create(initial)
+        self._sync_remote_task_pointer(node, project, task_id, run_id, None)
+        return created
+
+    def _sync_remote_task_pointer(self, node_name: str, project: str, task_id: Optional[str],
+                                  current_run: Optional[str], latest_verified_run: Optional[str]) -> None:
+        """远端 latest/latest_verified 软链与 CURRENT.json（best-effort，仅后端支持时触发）。"""
+        if not task_id or not hasattr(self.backend, "maintain_remote_task_links"):
+            return
+        try:
+            from .layout import read_current_pointers
+            cur = read_current_pointers(project, task_id)
+            cr = cur.get("current_run") or current_run
+            lv = latest_verified_run or cur.get("latest_verified_run")
+            self.backend.maintain_remote_task_links(node_name, project, task_id, cr, lv)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def status(self, project: str, run_id: str) -> dict[str, Any]:
+        led = RunLedger(project, run_id)
+        if not led.exists():
+            return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
+        st = led.load()
+        counts: dict[str, int] = {}
+        b_rows = []
+        for bid in st["branch_order"]:
+            b = st["branches"].get(bid)
+            if not b:
+                continue
+            s = b.get("status", "?")
+            counts[s] = counts.get(s, 0) + 1
+            ev = b.get("verified_evidence") or b.get("last_evidence") or {}
+            b_rows.append({
+                "id": bid, "status": s, "stage": b.get("stage"), "group": b.get("group"),
+                "job_id": b.get("job_id"), "attempt": b.get("attempt"),
+                "audit_class": b.get("audit_class"), "gate_id": b.get("gate_id"),
+                "energy_eV": ev.get("energy_ev"),
+            })
+        open_gates = [
+            {"gate_id": b["gate_id"], "kind": b.get("gate_kind"), "branch_id": bid}
+            for bid in st["branch_order"] for b in [st["branches"][bid]]
+            if b.get("status") == "waiting_human" and b.get("gate_id")
+        ]
+        terminal = all(b.get("status") in ("verified", "reused", "failed_terminal") for b in st["branches"].values())
+        return {
+            "ok": True, "project": project, "run_id": run_id, "status": st.get("status"),
+            "simulated": st.get("simulated"), "contract_hash": st.get("contract_hash"),
+            "revision": st.get("revision"), "branch_counts": counts, "branches": b_rows,
+            "open_gates": open_gates, "is_terminal": terminal,
+        }
+
+    def plan(self, project: str, run_id: str) -> dict[str, Any]:
+        led = RunLedger(project, run_id)
+        if not led.exists():
+            return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
+        st = led.load()
+        contract = ProtocolContract.from_dict(st["contract"])
+        ch = contract.physics_fingerprint()
+        node_policy = st.get("node_policy") or {"scheduler": "slurm", "max_ppn": 64}
+        active_jobs = sum(1 for b in st["branches"].values() if b.get("status") in ("submitted", "running"))
+        actions = []
+        for bid in st["branch_order"]:
+            b = st["branches"][bid]
+            dec = decide_next(b, contract, st["budgets"], st["gates"], st["auto_submit"],
+                              ch, st["node"], node_policy, active_jobs)
+            actions.append({"branch_id": bid, "action": dec["action"], "status": b.get("status"),
+                            "detail": {k: v for k, v in dec.items() if k not in ("branch_id", "action", "gate", "overrides")}})
+        return {"ok": True, "project": project, "run_id": run_id, "contract_hash": ch, "branch_actions": actions}
+
+    # ─────────────────── 四拍执行 ───────────────────
+
+    def tick(self, project: str, run_id: str, max_transitions: int = 300) -> dict[str, Any]:
+        led = RunLedger(project, run_id)
+        try:
+            with led.advance_lock(timeout=0.0):
+                return self._tick_locked(led, max_transitions=max_transitions)
+        except TimeoutError:
+            return {
+                "ok": False, "busy": True, "progressed": False, "transitions": 0,
+                "error": "另一进程正在推进该运行（advance.lock 占用），本次 tick 未执行",
+            }
+
+    def _tick_locked(self, led: RunLedger, max_transitions: int = 300) -> dict[str, Any]:
+        st0 = led.load()
+        contract = ProtocolContract.from_dict(st0["contract"])
+        ch = ProtocolContract.from_dict(st0["contract"]).physics_fingerprint()
+        node_cfg = self.backend.node_cfg(st0["node"])
+        node_policy = {
+            "scheduler": node_cfg.get("scheduler", "slurm"),
+            "max_ppn": node_cfg.get("max_ppn", 64),
+            "vasp_quarantined": bool(node_cfg.get("vasp_quarantined", False)),
+        }
+        transitions: list[dict[str, Any]] = []
+        total_steps = 0
+        any_progress = False
+
+        while total_steps < max_transitions:
+            changed_pass = False
+
+            # A. 批量轮询（每节点一次 SSH；网络失败返回 active 不误判）
+            poll_map: dict[str, dict[str, Any]] = {}
+            node_items: dict[str, list[dict[str, Any]]] = {}
+            st_poll = led.load()
+            for bid in st_poll["branch_order"]:
+                b = st_poll["branches"].get(bid)
+                if not b or b.get("status") not in ("submitted", "running"):
+                    continue
+                b_node = b.get("node") or st_poll["node"]
+                node_items.setdefault(b_node, []).append({
+                    "branch_id": bid, "job_id": b.get("job_id"),
+                    "remote_dir": b.get("remote_dir"), "submitted_ts": b.get("submitted_ts"),
+                    "attempt": b.get("attempt"),
+                })
+            for n_name, items in node_items.items():
+                try:
+                    res = self.backend.poll_jobs(n_name, items)
+                except Exception:  # noqa: BLE001
+                    res = {it["branch_id"]: {"state": "POLL_EXCEPTION", "active": True, "done": False, "failed": False} for it in items}
+                for bid, r in (res or {}).items():
+                    poll_map[bid] = r
+
+            if poll_map:
+                with led.edit() as s:
+                    for bid, r in poll_map.items():
+                        b = s["branches"].get(bid)
+                        if not b or b.get("status") not in ("submitted", "running"):
+                            continue
+                        old_st = b["status"]
+                        if r.get("active"):
+                            if b["status"] != "running":
+                                b["status"] = "running"
+                            b["last_poll_state"] = r.get("state")
+                        elif r.get("done"):
+                            b["status"] = "ready_collect"
+                        elif r.get("failed"):
+                            b["status"] = "audited"
+                            b["audit_class"] = "scheduler_failed"
+                            b["last_audit_class"] = "scheduler_failed"
+                            b["last_error_codes"] = [f"SCHEDULER_{r.get('state', 'FAILED')}"]
+                            b["last_scheduler_state"] = {"state": r.get("state"), "exit_code": r.get("exit_code")}
+                        if b["status"] != old_st:
+                            changed_pass = True
+
+            # B. 其它分支动作（每个动作前后比对签名，签名不变立即停止该分支内层循环，防空转）
+            st_view = led.load()
+            for bid in list(st_view["branch_order"]):
+                if total_steps >= max_transitions:
+                    break
+                branch_steps = 0
+                while branch_steps < 6 and total_steps < max_transitions:
+                    st_now = led.load()
+                    b_now = st_now["branches"].get(bid)
+                    if not b_now:
+                        break
+                    sig_before = _branch_sig(b_now)
+                    active_jobs = sum(1 for x in st_now["branches"].values() if x.get("status") in ("submitted", "running"))
+                    dec = decide_next(b_now, contract, st_now["budgets"], st_now["gates"], st_now["auto_submit"],
+                                      ch, st_now["node"], node_policy, active_jobs)
+                    action = dec["action"]
+                    if action in ("NOOP", "WAIT_GATE", "WAIT_CAPACITY", "WAIT_BACKOFF", "POLL"):
+                        break
+                    try:
+                        ok = self._exec_action(led, bid, dec, contract, ch, node_cfg)
+                    except Exception as e:  # noqa: BLE001 —— 单分支异常隔离为闸门而不是炸掉整轮 tick
+                        with led.edit() as s:
+                            bb = s["branches"].get(bid)
+                            if bb and bb.get("status") not in ("verified", "reused", "failed_terminal"):
+                                bb["status"] = "audited"
+                                bb["audit_class"] = "other_error"
+                                bb["last_audit_class"] = "other_error"
+                                bb["last_error_codes"] = [f"ACTION_EXCEPTION:{action}:{type(e).__name__}"]
+                        ok = True
+                    st_after_b = led.load()["branches"].get(bid, {})
+                    sig_after = _branch_sig(st_after_b)
+                    if action == "SUBMIT" and st_after_b.get("status") == "submitting":
+                        # 未确认提交本轮只试一次，交给下一轮 run_loop（按 poll_interval 间隔）认领
+                        transitions.append({"branch_id": bid, "action": action, "applied": True, "note": "submitting_retry_later"})
+                        any_progress = True
+                        break
+                    if sig_after != sig_before and ok:
+                        total_steps += 1
+                        branch_steps += 1
+                        any_progress = True
+                        changed_pass = True
+                        transitions.append({"branch_id": bid, "action": action, "applied": True})
+                    else:
+                        break
+
+            if not changed_pass:
+                break
+
+        st_end = led.load()
+        all_terminal = all(b.get("status") in ("verified", "reused", "failed_terminal") for b in st_end["branches"].values())
+        st_end_status = "done" if all_terminal else "running"
+        if st_end.get("status") != st_end_status:
+            with led.edit() as s:
+                s["status"] = st_end_status
+        return {
+            "ok": True, "project": led.project, "run_id": led.run_id,
+            "progressed": any_progress,
+            "transitions": len(transitions), "details": transitions[:50],
+            "status": self.status(led.project, led.run_id),
+        }
+
+    def _exec_action(self, led: RunLedger, bid: str, dec: dict[str, Any],
+                     contract: ProtocolContract, ch: str, node_cfg: dict[str, Any]) -> bool:
+        try:
+            return self._exec_action_inner(led, bid, dec, contract, ch, node_cfg)
+        except _Rollback as rb:
+            return bool(rb.payload)
+
+    def _exec_action_inner(self, led: RunLedger, bid: str, dec: dict[str, Any],
+                           contract: ProtocolContract, ch: str, node_cfg: dict[str, Any]) -> bool:
+        action = dec["action"]
+        if action == "CONSUME_GATE":
+            with led.edit() as s:
+                b = s["branches"].get(bid)
+                if not b or b.get("status") != "waiting_human":
+                    raise _Rollback(False)
+                gid = b.get("gate_id")
+                g = s["gates"].get(gid)
+                if not g or g.get("status") != "approved":
+                    raise _Rollback(False)
+                apply_gate_choice(b, g)
+                if g.get("kind") not in STANDING_GATE_KINDS:
+                    # 一次性事件闸门消费后落 consumed，绝不二次生效
+                    g["status"] = "consumed"
+                    g["consumed_ts"] = time.time()
+            return True
+
+        if action == "ASK_HUMAN":
+            g = dec["gate"]
+            kind = g["kind"]
+            meta = dict(g.get("meta") or {})
+            with led.edit() as s:
+                b = s["branches"][bid]
+                prev_status = b.get("status") if b.get("status") != "waiting_human" else b.get("resume_status")
+                meta.setdefault("resume_status", prev_status or "inputs_ready")
+                if kind in STANDING_GATE_KINDS:
+                    gid = make_gate_id(kind, bid, ch)
+                    prev = s["gates"].get(gid)
+                    if prev and prev.get("status") == "approved":
+                        # 常驻政策闸门已批准：直接按批准态恢复（恢复后 preflight 放行，不会再弹同闸门）
+                        b["resume_status"] = prev.get("meta", {}).get("resume_status") or meta.get("resume_status")
+                        apply_gate_choice(b, prev)
+                        return True
+                    rec = {**build_gate(kind, bid, ch, meta=meta), "status": "open"}
+                    s["gates"][gid] = rec
+                else:
+                    # 一次性事件闸门：铸造全新未使用过的 gate_id，绝不复用任何旧批准！
+                    seq = int(b.get("gate_seq", 0))
+                    g2 = build_gate(kind, bid, ch, meta=meta, seq=seq)
+                    while g2["gate_id"] in s["gates"]:
+                        seq += 1
+                        g2 = build_gate(kind, bid, ch, meta=meta, seq=seq)
+                    b["gate_seq"] = seq + 1
+                    s["gates"][g2["gate_id"]] = g2
+                    gid = g2["gate_id"]
+                b["resume_status"] = meta.get("resume_status")
+                b["status"] = "waiting_human"
+                b["gate_id"] = gid
+                b["gate_kind"] = kind
+            return True
+
+        if action == "GENERATE_INPUT":
+            return self._prepare_draft(led, bid, contract, node_cfg)
+
+        if action == "SUBMIT":
+            return self._submit_branch(led, bid, contract, ch, node_cfg, resume_attempt=bool(dec.get("resume_attempt")))
+
+        if action == "COLLECT":
+            return self._collect_and_audit(led, bid, contract, node_cfg)
+
+        if action == "AUDIT_EXISTING":
+            return self._audit_existing(led, bid, contract)
+
+        if action == "RETRY_SCF":
+            # SCF 重试：若弛豫已有 CONTCAR 则接着最后几何重试电子自洽，否则用原输入几何
+            st = led.load()
+            b = st["branches"][bid]
+            use_pos_text = None
+            cp = Path(b.get("last_contcar_path") or "")
+            if b.get("stage") == "relax" and cp.is_file():
+                canon_c, _, _, _ = _canonical_poscar_and_meta(poscar_text=cp.read_text(encoding="utf-8", errors="replace"))
+                use_pos_text = canon_c
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                if bb.get("status") != "audited":
+                    raise _Rollback(False)
+                merged = dict(bb.get("overrides") or {})
+                merged.update(dec.get("overrides") or {})
+                bb["overrides"] = merged
+                bb["scf_retries"] = int(bb.get("scf_retries", 0)) + 1
+                if use_pos_text is not None:
+                    canon, pos_sha, _, _ = _canonical_poscar_and_meta(poscar_text=use_pos_text)
+                    s["structures"][pos_sha] = canon
+                    bb["input_poscar_sha256"] = pos_sha
+                else:
+                    bb["input_poscar_sha256"] = bb["poscar_sha256"]
+            self._prepare_draft(led, bid, contract, node_cfg, poscar_text=use_pos_text, keep_status="inputs_ready")
+            return True
+
+        if action == "RESUME_IONIC":
+            st = led.load()
+            b = st["branches"][bid]
+            contcar_p = Path(b["last_contcar_path"])
+            canon, pos_sha, _, _ = _canonical_poscar_and_meta(poscar_text=contcar_p.read_text(encoding="utf-8", errors="replace"))
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                if bb.get("status") != "audited":
+                    raise _Rollback(False)
+                s["structures"][pos_sha] = canon
+                bb["input_poscar_sha256"] = pos_sha
+                bb["ionic_resumes"] = int(bb.get("ionic_resumes", 0)) + 1
+                bb["resumed_from_contcar"] = True
+            self._prepare_draft(led, bid, contract, node_cfg, poscar_text=canon, keep_status="inputs_ready")
+            return True
+
+        if action == "FAN_OUT_STATIC":
+            return self._spawn_static_child(led, bid)
+
+        if action == "MARK_VERIFIED":
+            with led.edit() as s:
+                b = s["branches"][bid]
+                if b.get("status") == "verified":
+                    raise _Rollback(False)
+                b["status"] = "verified"
+                b["verified_at"] = time.time()
+                if b.get("audit_class") == "ok":
+                    ev = b.get("last_evidence")
+                    if ev:
+                        b["verified_evidence"] = ev
+            st_after = led.load()
+            self._store_cache_if_eligible(st_after, bid)
+            return True
+
+        return False
+
+    def _check_cache_hit(self, project: str, b: dict[str, Any],
+                         contract: ProtocolContract, ch: str) -> Optional[dict[str, Any]]:
+        if not b.get("use_cache", True):
+            return None
+        if b.get("stage") == "relax" and b.get("want_static"):
+            return None
+        simulated = bool(getattr(self.backend, "is_simulated", False))
+        ckey = cache_key(ch, b["stage"], bool(b.get("want_static")), b["poscar_sha256"], simulated=simulated)
+        rec = CacheIndex(project).get(ckey)
+        if not rec or rec.get("simulated", False) != simulated:
+            return None
+        p = Path(rec.get("outcar_path") or "")
+        if not p.is_file():
+            return None
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            return None
+        if _sha256_bytes(raw) != rec.get("outcar_sha256"):
+            return None
+        findings = audit_outcar(raw.decode("utf-8", "replace"), contract, b["species_order"], b["stage"],
+                                expected_cores=None, vasp_out_text="")
+        if classify_outcar_failure(findings) != "ok":
+            return None
+        if any(f.code == "OUTCAR_FIELDS_INCOMPLETE" for f in findings):
+            return None
+        ev = dict(rec.get("evidence") or {})
+        ev["reused"] = True
+        ev["reused_from"] = str(p)
+        ev["outcar_path"] = str(p)
+        ev["outcar_sha256"] = _sha256_bytes(raw)
+        return ev
+
+    def _store_cache_if_eligible(self, st: dict[str, Any], bid: str) -> None:
+        b = st["branches"].get(bid)
+        if not b or not b.get("use_cache", True) or not b.get("energy_for_group"):
+            return
+        ev = b.get("verified_evidence")
+        if not ev or not ev.get("outcar_path"):
+            return
+        simulated = bool(getattr(self.backend, "is_simulated", False))
+        ckey = cache_key(st["contract_hash"], b["stage"], bool(b.get("want_static")), b["poscar_sha256"],
+                         simulated=simulated)
+        CacheIndex(st["project"]).put(ckey, {
+            "outcar_path": ev["outcar_path"],
+            "outcar_sha256": ev.get("outcar_sha256"),
+            "contract_hash": st["contract_hash"],
+            "stage": b["stage"],
+            "evidence": ev,
+            "simulated": simulated,
+        })
+
+    def _render_input_dir(self, target_dir: Path, pos_text: str, contract: ProtocolContract,
+                          b: dict[str, Any], node_cfg: dict[str, Any], st: dict[str, Any],
+                          job_name: str) -> tuple[list[str], str]:
+        target_dir.mkdir(parents=True, exist_ok=False)
+        (target_dir / "POSCAR").write_text(pos_text, encoding="utf-8", newline="\n")
+        incar_text = render_incar(contract, b["species_order"], b["stage"],
+                                  overrides=b.get("overrides") or {}, counts=b.get("counts"))
+        (target_dir / "INCAR").write_text(incar_text, encoding="utf-8", newline="\n")
+        (target_dir / "KPOINTS").write_text(render_kpoints(contract, pos_text, b["stage"]), encoding="utf-8", newline="\n")
+
+        scheduler = str(node_cfg.get("scheduler", "slurm")).lower()
+        script_name = self.backend.script_name(node_cfg) if hasattr(self.backend, "script_name") else (
+            "job.sbatch" if scheduler == "slurm" else "job.pbs"
+        )
+        ppn_eff = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64)))
+        job_script = render_job_script(
+            node_cfg, job_name=job_name, ppn=ppn_eff,
+            mem_gb=int(st["mem_gb"]) if scheduler == "slurm" else None,
+            require_ld_library=node_needs_ld_library(node_cfg),
+        )
+        (target_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
+
+        pmode = self.backend.potcar_mode(st["node"])
+        potcar_err: list[str] = []
+        if pmode == "local_upload":
+            ok_p, msg_p = self.backend.ensure_local_potcar(target_dir, contract, b["species_order"])
+            if not ok_p:
+                potcar_err.append(f"POTCAR_BUILD_FAIL: {msg_p}")
+        audit = audit_input_set(
+            target_dir, contract, b["species_order"], b["stage"],
+            require_local_potcar=(pmode == "local_upload"),
+            scheduler=scheduler, script_name=script_name, node_cfg=node_cfg,
+        )
+        errs = [f"{f.code}: {f.message}" for f in audit if f.severity == "error"] + potcar_err
+        return errs, script_name
+
+    def _prepare_draft(self, led: RunLedger, bid: str, contract: ProtocolContract,
+                       node_cfg: dict[str, Any], poscar_text: Optional[str] = None,
+                       keep_status: Optional[str] = None) -> bool:
+        st = led.load()
+        b = st["branches"][bid]
+        if not keep_status:
+            cache_ev = self._check_cache_hit(st["project"], b, contract, st["contract_hash"])
+            if cache_ev is not None:
+                with led.edit() as s:
+                    bb = s["branches"][bid]
+                    if bb.get("status") != "planned":
+                        raise _Rollback(False)
+                    bb["status"] = "reused"
+                    bb["verified_at"] = time.time()
+                    bb["verified_evidence"] = cache_ev
+                    bb["last_evidence"] = cache_ev
+                    bb["audit_class"] = "ok"
+                return True
+        else:
+            cache_ev = None
+
+        pos_sha_use = b.get("input_poscar_sha256") or b["poscar_sha256"]
+        pos_text = poscar_text or st["structures"][pos_sha_use]
+        tmp_draft = led.branch_dir(bid) / f"draft.tmp.{os.getpid()}.{int(time.time()*1000)}"
+        if tmp_draft.exists():
+            shutil.rmtree(tmp_draft)
+        errs, _ = self._render_input_dir(tmp_draft, pos_text, contract, b, node_cfg, st, job_name="draftjob")
+        draft = led.branch_dir(bid) / "draft"
+        # 原子目录交换（仅推进锁内单写者执行）
+        old_draft = led.branch_dir(bid) / f"draft.old.{os.getpid()}"
+        if draft.exists():
+            os.rename(draft, old_draft)
+        os.rename(tmp_draft, draft)
+        if old_draft.exists():
+            shutil.rmtree(old_draft, ignore_errors=True)
+
+        with led.edit() as s:
+            bb = s["branches"][bid]
+            bb["status"] = keep_status or "inputs_ready"
+            bb["input_audit_errors"] = errs
+        return True
+
+    def _submit_branch(self, led: RunLedger, bid: str, contract: ProtocolContract, ch: str,
+                       node_cfg: dict[str, Any], resume_attempt: bool = False) -> bool:
+        st = led.load()
+        b = st["branches"][bid]
+        if b.get("status") not in ("inputs_ready", "submitting"):
+            return False
+        if b.get("input_audit_errors"):
+            return False
+
+        project, run_id, node_name = st["project"], st["run_id"], st["node"]
+        pmode = self.backend.potcar_mode(node_name)
+        scheduler = str(node_cfg.get("scheduler", "slurm")).lower()
+        script_name = self.backend.script_name(node_cfg) if hasattr(self.backend, "script_name") else (
+            "job.sbatch" if scheduler == "slurm" else "job.pbs"
+        )
+
+        resume_now = resume_attempt and b.get("status") == "submitting"
+        # Phase 1：锁内原子认领 attempt N 并二次重检状态（防并发覆盖已提交分支）
+        with led.edit() as s:
+            bb = s["branches"][bid]
+            if resume_now:
+                if bb.get("status") != "submitting":
+                    raise _Rollback(False)
+                N = int(bb["attempt"])
+            else:
+                if bb.get("status") != "inputs_ready":
+                    raise _Rollback(False)
+                N = int(bb.get("attempt", 0)) + 1
+                bb["attempt"] = N
+            bb["status"] = "submitting"
+            bb["remote_dir"] = remote_attempt_path(
+                node_cfg, project, run_id, bid, N,
+                task_id=st.get("task_id") if st.get("dir_layout_version", 2) == 2 else None,
+            )
+            bb["job_name"] = make_job_name(run_id, bid, N)
+
+        st2 = led.load()
+        b2 = st2["branches"][bid]
+        remote_dir, job_name = b2["remote_dir"], b2["job_name"]
+        attempt_dir = led.branch_dir(bid) / f"a{N}"
+        in_dir = attempt_dir / "input"
+
+        if in_dir.exists():
+            # resume 情形目录已建好；仅当尚未确认上传完成时补齐缺失文件，绝不动已上传运行中的内容
+            if int(b2.get("upload_done_for_attempt") or 0) != N:
+                src_draft = led.branch_dir(bid) / "draft"
+                for f in src_draft.iterdir():
+                    if f.is_file():
+                        shutil.copy2(f, in_dir / f.name)
+        else:
+            src_draft = led.branch_dir(bid) / "draft"
+            tmp_in = attempt_dir / f"input.tmp.{os.getpid()}"
+            if tmp_in.exists():
+                shutil.rmtree(tmp_in)
+            shutil.copytree(src_draft, tmp_in)
+            in_dir.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(tmp_in, in_dir)
+
+        ppn_eff = min(int(st2["ppn"]), int(node_cfg.get("max_ppn", 64)))
+        job_script = render_job_script(
+            node_cfg, job_name=job_name, ppn=ppn_eff,
+            mem_gb=int(st2["mem_gb"]) if scheduler == "slurm" else None,
+            require_ld_library=node_needs_ld_library(node_cfg),
+        )
+        (in_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
+
+        audit = audit_input_set(
+            in_dir, contract, b2["species_order"], b2["stage"],
+            require_local_potcar=(pmode == "local_upload"),
+            scheduler=scheduler, script_name=script_name, node_cfg=node_cfg,
+        )
+        errs = [f"{f.code}: {f.message}" for f in audit if f.severity == "error"]
+        if errs:
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                bb["status"] = "inputs_ready"
+                bb["input_audit_errors"] = errs
+            return True
+
+        already_uploaded = int(b2.get("upload_done_for_attempt") or 0) == N
+        if not already_uploaded:
+            try:
+                ok_up, msg_up = self.backend.upload_inputs(node_name, in_dir, remote_dir, script_name)
+            except Exception as e:  # noqa: BLE001
+                ok_up, msg_up = False, f"upload exception: {e}"
+            if not ok_up:
+                # 上传失败（作业尚未提交）：进入 submit_failed 闸门，不在 submitting 里死循环
+                with led.edit() as s:
+                    bb = s["branches"][bid]
+                    bb["submit_error"] = msg_up
+                    bb["status"] = "submit_failed"
+                return True
+            with led.edit() as s:
+                s["branches"][bid]["upload_done_for_attempt"] = N
+
+        variants = [contract.potcar_for(el) for el in b2["species_order"]]
+        try:
+            ok_s, res_s = self.backend.submit_job(
+                node_name, remote_dir, script_name, job_name, variants, pmode,
+                meta={"branch_id": bid, "stage": b2["stage"], "attempt": N, "ppn": ppn_eff, "contract": contract.to_dict()},
+            )
+        except Exception as e:  # noqa: BLE001
+            ok_s, res_s = False, f"SUBMIT_TRANSPORT_UNCERTAIN: submit exception {e}"
+
+        with led.edit() as s:
+            bb = s["branches"][bid]
+            if int(bb.get("attempt", N)) != N or bb.get("status") != "submitting":
+                raise _Rollback(False)
+            if ok_s:
+                bb["job_id"] = res_s
+                bb["status"] = "submitted"
+                bb["submitted_ts"] = time.time()
+                bb["submit_error"] = None
+                s["receipts"].append({
+                    "ts": bb["submitted_ts"], "branch_id": bid, "attempt": N,
+                    "job_id": res_s, "remote_dir": remote_dir, "type": "submit",
+                })
+                s["receipts"] = s["receipts"][-100:]
+            elif _is_uncertain_submit(str(res_s)):
+                # SSH 超时/连接不确定：远端可能已接单，下一轮走 .job_id/队列/sacct 认领
+                unconfirmed = int(bb.get("submit_unconfirmed_count", 0)) + 1
+                bb["submit_unconfirmed_count"] = unconfirmed
+                bb["submit_error"] = str(res_s)[:300]
+                if unconfirmed > MAX_SUBMIT_UNCONFIRMED:
+                    bb["status"] = "submit_failed"
+                else:
+                    bb["status"] = "submitting"
+            else:
+                # 确定性 sbatch/qsub 拒绝：立即升 submit_failed 闸门，绝不自动重投！
+                bb["submit_error"] = str(res_s)[:300]
+                bb["status"] = "submit_failed"
+        return True
+
+    def _audit_text_for_branch(self, text: str, vasp_out_text: str, b: dict[str, Any],
+                               contract: ProtocolContract, node_cfg: dict[str, Any],
+                               st: dict[str, Any], check_cores: bool = True) -> tuple[str, dict[str, Any], list[Finding]]:
+        expected_cores = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64))) if check_cores else None
+        findings = audit_outcar(text, contract, b["species_order"], b["stage"],
+                                expected_nkpts=b.get("expected_nkpts"), expected_cores=expected_cores,
+                                vasp_out_text=vasp_out_text)
+        cls = classify_outcar_failure(findings)
+        d = parse_outcar(text, species_order=b["species_order"], vasp_out_text=vasp_out_text)
+        energy = d["sigma0_ev"] if d["sigma0_ev"] is not None else d["toten_ev"]
+        energy_source = "sigma0" if d["sigma0_ev"] is not None else "toten_fallback"
+        ev = {
+            "energy_ev": energy, "energy_source": energy_source,
+            "toten_ev": d["toten_ev"], "sigma0_ev": d["sigma0_ev"],
+            "tot_mag": d.get("tot_mag"), "ionic_steps": d.get("ionic_steps"),
+            "max_force_ev_a": d.get("max_force_ev_a"),
+            "u_observed": d.get("u_observed"), "potcar_variants": d.get("potcar_variants"),
+            "potcar_titels_full": d.get("potcar_titels_full"),
+            "ismear": d.get("ismear"), "encut": d.get("encut"), "nkpts": d.get("nkpts"),
+            "nsw": d.get("nsw"), "cores": d.get("cores"),
+            "audit_class": cls, "contract_hash": st["contract_hash"],
+            "simulated": bool(getattr(self.backend, "is_simulated", False)),
+            "ts": time.time(),
+        }
+        return cls, ev, findings
+
+    def _collect_and_audit(self, led: RunLedger, bid: str,
+                           contract: ProtocolContract, node_cfg: dict[str, Any]) -> bool:
+        st = led.load()
+        b = st["branches"][bid]
+        attempt = int(b.get("attempt", 1))
+        recollect_seq = int(b.get("recollect_seq", 0))
+        attempt_dir = led.branch_dir(bid) / f"a{attempt}"
+        collected = attempt_dir / ("collected" if recollect_seq == 0 else f"collected_r{recollect_seq}")
+
+        if not collected.is_dir():
+            ok, msg = self.backend.collect_outputs(st["node"], b["remote_dir"], collected)
+            if not ok:
+                with led.edit() as s:
+                    bb = s["branches"][bid]
+                    cnt = int(bb.get("collect_attempts", 0)) + 1
+                    backoff = min(300.0, 30.0 * (2 ** min(cnt - 1, 3)))
+                    bb["collect_attempts"] = cnt
+                    bb["next_collect_ts"] = time.time() + backoff
+                    bb["collect_error"] = msg
+                    bb["status"] = "ready_collect"
+                return True
+
+        outcar_p = collected / "OUTCAR"
+        text = outcar_p.read_text(encoding="utf-8", errors="replace")
+        vout_p = collected / "vasp.out"
+        vout = vout_p.read_text(encoding="utf-8", errors="replace") if vout_p.is_file() else ""
+        cls, ev, findings = self._audit_text_for_branch(text, vout, b, contract, node_cfg, st, check_cores=True)
+        ev["outcar_path"] = str(outcar_p.resolve())
+        ev["outcar_sha256"] = _sha256_file(outcar_p)
+
+        contcar_p = collected / "CONTCAR"
+        contcar_path = str(contcar_p.resolve()) if contcar_p.is_file() and contcar_p.stat().st_size > 0 else None
+
+        _atomic_write_json(attempt_dir / f"evidence_r{recollect_seq}.json", {
+            "branch_id": bid, "attempt": attempt, "audit_class": cls, "evidence": ev,
+            "findings": [f.to_dict() for f in findings],
+        })
+
+        with led.edit() as s:
+            bb = s["branches"][bid]
+            bb["status"] = "audited"
+            bb["audit_class"] = cls
+            bb["last_audit_class"] = cls
+            bb["last_evidence"] = ev
+            bb["last_error_codes"] = [f.code for f in findings if f.severity == "error"]
+            bb["last_findings"] = [f.to_dict() for f in findings[:20]]
+            bb["last_contcar_path"] = contcar_path or bb.get("last_contcar_path")
+            bb["next_collect_ts"] = 0.0
+            if cls == "ok":
+                bb["verified_evidence"] = ev
+        return True
+
+    def _audit_existing(self, led: RunLedger, bid: str, contract: ProtocolContract) -> bool:
+        st = led.load()
+        b = st["branches"][bid]
+        p = Path(b["existing_outcar"])
+        if not p.is_file():
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                bb["status"] = "audited"
+                bb["audit_class"] = "aborted_or_crash"
+                bb["last_error_codes"] = [f"EXISTING_OUTCAR_NOT_FOUND: {p}"]
+            return True
+        text = p.read_text(encoding="utf-8", errors="replace")
+        cls, ev, findings = self._audit_text_for_branch(text, "", b, contract, st["node_policy"], st, check_cores=False)
+        ev["outcar_path"] = str(p.resolve())
+        ev["outcar_sha256"] = _sha256_file(p)
+        ev["existing_file_audit"] = True
+        with led.edit() as s:
+            bb = s["branches"][bid]
+            bb["status"] = "audited"
+            bb["audit_class"] = cls
+            bb["last_audit_class"] = cls
+            bb["last_evidence"] = ev
+            bb["last_error_codes"] = [f.code for f in findings if f.severity == "error"]
+            bb["last_findings"] = [f.to_dict() for f in findings[:20]]
+            if cls == "ok":
+                bb["verified_evidence"] = ev
+        return True
+
+    def _spawn_static_child(self, led: RunLedger, bid: str) -> bool:
+        st = led.load()
+        b = st["branches"][bid]
+        contcar_p = Path(b.get("last_contcar_path") or "")
+        if not contcar_p.is_file():
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                bb["status"] = "audited"
+                bb["audit_class"] = "aborted_or_crash"
+                bb["last_error_codes"] = ["CONTCAR_MISSING_FOR_STATIC"]
+            return True
+        canon, pos_sha, sp_order, counts = _canonical_poscar_and_meta(
+            poscar_text=contcar_p.read_text(encoding="utf-8", errors="replace")
+        )
+        child_id = f"{bid}__static"
+        inherit_overrides = {k: v for k, v in (b.get("overrides") or {}).items() if k in ALLOWED_RENDER_OVERRIDES}
+        with led.edit() as s:
+            if child_id not in s["branches"]:
+                s["branches"][child_id] = {
+                    "id": child_id, "group": b["group"], "stage": "static", "want_static": False,
+                    "coeff": b["coeff"], "is_reference": b["is_reference"],
+                    "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
+                    "species_order": sp_order, "counts": counts,
+                    "overrides": inherit_overrides, "attempt": 0, "status": "planned",
+                    "static_child_id": None, "static_child_spawned": True, "parent_id": bid,
+                    "energy_for_group": True, "use_cache": b.get("use_cache", True),
+                    "scf_retries": 0, "ionic_resumes": 0,
+                    "extra_scf_budget": 0, "extra_ionic_budget": 0,
+                    "gate_seq": 0, "collect_attempts": 0, "recollect_seq": 0,
+                }
+                s["branch_order"].append(child_id)
+            s["structures"][pos_sha] = canon
+            bb = s["branches"][bid]
+            bb["static_child_id"] = child_id
+            bb["static_child_spawned"] = True
+            bb["status"] = "verified"
+            bb["verified_at"] = time.time()
+            bb["energy_for_group"] = False
+            if bb.get("last_evidence"):
+                bb["verified_evidence"] = bb["last_evidence"]
+        return True
+
+    # ─────────────────── 人工控制：闸门批准与主动终止 ───────────────────
+
+    def approve(self, project: str, run_id: str, gate_id: str, choice: str, by: str = "user") -> dict[str, Any]:
+        led = RunLedger(project, run_id)
+        if not led.exists():
+            return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
+        st_pre = led.load()
+        rec_pre = (st_pre.get("gates") or {}).get(gate_id)
+        if not rec_pre:
+            return {"ok": False, "error": f"未找到闸门 {gate_id}"}
+        opts = [o.get("choice") for o in (rec_pre.get("options") or [])]
+        if opts and choice not in opts:
+            return {"ok": False, "error": f"非法 choice '{choice}'，可选: {opts}"}
+
+        to_cancel: list[tuple[str, list[str]]] = []
+        try:
+            with led.edit() as s:
+                live_ch = ProtocolContract.from_dict(s["contract"]).physics_fingerprint()
+                if live_ch != s.get("contract_hash"):
+                    raise _Rollback({"ok": False, "error": "契约已变更（物理参数哈希与账本不一致），旧闸门审批失效，请重新审核"})
+                res = approve_gate_record(s, gate_id, choice, by=by, current_contract_hash=live_ch)
+                if not res.get("ok"):
+                    raise _Rollback(res)
+                if (rec_pre.get("kind") == "non_mp_u") and choice == "approve":
+                    bid = rec_pre.get("branch_id")
+                    if bid in s["branches"]:
+                        s["branches"][bid]["u_user_confirmed_via_gate"] = True
+                s["status"] = "running"
+                # 若用户在事件闸门选择 abort，且该分支仍有在跑作业号 → 记录待锁外取消
+                if choice in ("abort", "reject") and rec_pre.get("branch_id") in s["branches"]:
+                    bb = s["branches"][rec_pre["branch_id"]]
+                    if bb.get("job_id") and bb.get("status") in ("submitted", "running"):
+                        to_cancel.append((s["node"], [str(bb["job_id"])]))
+        except _Rollback as rb:
+            return rb.payload
+
+        for node, ids in to_cancel:
+            try:
+                self.backend.cancel_jobs(node, ids)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
+    def abort_branches(self, project: str, run_id: str,
+                       branch_ids: Optional[list[str]] = None) -> dict[str, Any]:
+        """主动终止分支：在跑作业先记 failed_terminal，再在锁外调调度器取消（不留孤儿作业）。"""
+        led = RunLedger(project, run_id)
+        if not led.exists():
+            return {"ok": False, "error": f"未找到运行账本 {project}/{run_id}"}
+        cancel_groups: dict[str, list[str]] = {}
+        aborted: list[str] = []
+        with led.edit() as s:
+            bids = list(branch_ids) if branch_ids else list(s["branch_order"])
+            for bid in bids:
+                b = s["branches"].get(bid)
+                if not b or b.get("status") == "verified":
+                    continue
+                if b.get("job_id") and b.get("status") in ("submitted", "running", "submitting"):
+                    cancel_groups.setdefault(s["node"], []).append(str(b["job_id"]))
+                b["status"] = "failed_terminal"
+                b["terminal_reason"] = "用户主动终止 (abort_branches)"
+                aborted.append(bid)
+            s["status"] = "running"
+
+        cancelled = []
+        for node, ids in cancel_groups.items():
+            try:
+                ok_c, msg_c = self.backend.cancel_jobs(node, ids)
+            except Exception as e:  # noqa: BLE001
+                ok_c, msg_c = False, str(e)
+            cancelled.append({"node": node, "job_ids": ids, "ok": bool(ok_c), "detail": msg_c})
+        return {"ok": True, "aborted": aborted, "cancelled": cancelled}
+
+    # ─────────────────── 结果合成与闸门唤醒循环 ───────────────────
+
+    def synthesize(self, project: str, run_id: str, write: bool = False,
+                   write_note: bool = False) -> dict[str, Any]:
+        led = RunLedger(project, run_id)
+        st = led.load()
+        branches = st["branches"]
+        groups: dict[str, dict[str, Any]] = {}
+        rows: list[dict[str, Any]] = []
+
+        group_names = sorted({b.get("group", "default") for b in branches.values() if not b.get("parent_id")})
+        for gname in group_names:
+            mode = (st.get("group_modes") or {}).get(gname, "sum")
+            contribs: list[dict[str, Any]] = []
+            missing: list[str] = []
+            failed_slots: list[str] = []
+            for bid in st["branch_order"]:
+                b = branches[bid]
+                if b.get("group", "default") != gname or b.get("parent_id"):
+                    continue
+                target = b
+                if b.get("stage") == "relax" and b.get("want_static"):
+                    cid = b.get("static_child_id")
+                    if cid and cid in branches:
+                        target = branches[cid]
+                    else:
+                        if b.get("status") == "failed_terminal":
+                            failed_slots.append(bid)
+                        else:
+                            missing.append(bid)
+                        continue
+                if target.get("status") in ("verified", "reused") and target.get("verified_evidence"):
+                    ev = target["verified_evidence"]
+                    e_val = ev.get("energy_ev")
+                    row = {
+                        "branch_id": target["id"], "slot_branch_id": bid, "group": gname,
+                        "coeff": float(target.get("coeff", b.get("coeff", 1.0))),
+                        "is_reference": bool(target.get("is_reference", b.get("is_reference"))),
+                        "energy_eV": e_val, "energy_source": ev.get("energy_source"),
+                        "toten_eV": ev.get("toten_ev"), "sigma0_eV": ev.get("sigma0_ev"),
+                        "status": target["status"], "audit_class": target.get("audit_class"),
+                        "tot_mag_uB": ev.get("tot_mag"), "outcar_path": ev.get("outcar_path"),
+                        "outcar_sha256": ev.get("outcar_sha256"),
+                    }
+                    pid = target.get("parent_id")
+                    if pid and pid in branches:
+                        pev = branches[pid].get("verified_evidence") or {}
+                        pmag, cmag = pev.get("tot_mag"), ev.get("tot_mag")
+                        pe = pev.get("energy_ev")
+                        row["relax_static_mag_shift_uB"] = (round(abs(cmag - pmag), 4)
+                                                           if pmag is not None and cmag is not None else None)
+                        row["relax_static_dE_eV"] = (round(abs(e_val - pe), 6)
+                                                     if pe is not None and e_val is not None else None)
+                    if e_val is None:
+                        missing.append(f"{target['id']}(energy_unparsed)")
+                    else:
+                        contribs.append(row)
+                        rows.append(row)
+                elif target.get("status") in ("failed_terminal",) or b.get("status") == "failed_terminal":
+                    failed_slots.append(target["id"])
+                else:
+                    missing.append(f"{target['id']}(status={target.get('status')})")
+
+            complete = (not missing and not failed_slots and bool(contribs))
+            vals = [float(r["energy_eV"]) for r in contribs if r["energy_eV"] is not None]
+            coeff_sum = sum(float(r["coeff"]) for r in contribs if r["energy_eV"] is not None)
+            val = None
+            if vals:
+                val = (sum(vals) / len(vals)) if mode == "mean" else sum(
+                    float(r["coeff"]) * float(r["energy_eV"]) for r in contribs if r["energy_eV"] is not None
+                )
+                val = round(val, 8)
+
+            peer_buckets: dict[float, list[float]] = {}
+            for r in contribs:
+                if r.get("is_reference") or r["energy_eV"] is None:
+                    continue
+                peer_buckets.setdefault(round(float(r["coeff"]), 6), []).append(float(r["energy_eV"]))
+            gaps: list[float] = []
+            for pv in peer_buckets.values():
+                for i in range(len(pv)):
+                    for j in range(i + 1, len(pv)):
+                        gaps.append(abs(pv[i] - pv[j]))
+            min_gap = round(min(gaps), 8) if gaps else None
+
+            reasons: list[str] = []
+            if not complete:
+                reasons.append("槽位未全部完成核验，当前值仅部分汇总，不可作最终结论")
+            if min_gap is not None and min_gap < 0.1:
+                reasons.append(f"同组同系数最小能量差 {min_gap:.4f} eV < 0.1 eV，排序在电子/磁态误差内不可靠（024 规则）")
+            if any(r.get("energy_source") != "sigma0" for r in contribs):
+                reasons.append("存在 energy(sigma->0) 缺失回退 TOTEN 的行")
+            if any((r.get("relax_static_mag_shift_uB") or 0.0) > 1.0 for r in contribs):
+                reasons.append("部分位点弛豫末态与统一静态总磁矩差 >1 μB，建议核对磁构型")
+            for r in contribs:
+                if branches.get(r["branch_id"], {}).get("stage") == "relax" and branches.get(r["branch_id"], {}).get("want_static") is False:
+                    reasons.append(f"{r['branch_id']} 未派生统一静态（want_static=False），能量口径需人工注意")
+                    break
+
+            ranking_conf = "high" if (complete and not reasons) else "low"
+            groups[gname] = {
+                "group": gname, "mode": mode, "complete": complete, "partial": not complete,
+                "value_eV": val, "energy_contribution_count": len(contribs),
+                "missing_slots": missing, "failed_slots": failed_slots,
+                "min_peer_gap_eV": min_gap, "ranking_confidence": ranking_conf,
+                "reasons": reasons, "rows": contribs,
+                "coeff_sum_check": round(coeff_sum, 6),
+            }
+
+        failed_branches = [bid for bid, b in branches.items() if b.get("status") == "failed_terminal"]
+        open_gates = [
+            {k: g.get(k) for k in ("gate_id", "kind", "branch_id", "question", "options")}
+            for bid in st["branch_order"] for b in [branches[bid]]
+            if b.get("status") == "waiting_human" and b.get("gate_id") in st["gates"]
+            for g in [st["gates"][b["gate_id"]]]
+        ]
+        all_done = all(b.get("status") in ("verified", "reused") for b in branches.values())
+        result = {
+            "project": project, "run_id": run_id,
+            "complete": all_done and all(g["complete"] for g in groups.values()),
+            "simulated": bool(st.get("simulated")),
+            "contract_hash": st.get("contract_hash"),
+            "verified_or_reused_count": sum(1 for b in branches.values() if b.get("status") in ("verified", "reused")),
+            "failed_branches": failed_branches, "open_gates_count": len(open_gates),
+            "open_gates": open_gates, "groups": groups, "rows": rows,
+            "generated_at": time.time(),
+        }
+        if write:
+            _write_reports(led.dir, result, st, write_note=write_note)
+        return result
+
+    def run_loop(self, project: str, run_id: str, poll_interval: float = 30.0,
+                 max_wall_seconds: float = 86400.0) -> dict[str, Any]:
+        t0 = time.monotonic()
+        led = RunLedger(project, run_id)
+        reason = "error"
+        err_msg = None
+        st: Optional[dict[str, Any]] = None
+        try:
+            while True:
+                t_res = self.tick(project, run_id)
+                if t_res.get("busy"):
+                    reason = "busy"
+                    break
+                st = led.load()
+                waiting = [b for b in st["branches"].values() if b.get("status") == "waiting_human"]
+                if waiting:
+                    reason = "human_gate"
+                    break
+                terminal_statuses = {"verified", "reused", "failed_terminal"}
+                if all(b.get("status") in terminal_statuses for b in st["branches"].values()):
+                    has_failed = any(b.get("status") == "failed_terminal" for b in st["branches"].values())
+                    reason = "done_with_failures" if has_failed else "done"
+                    break
+                if time.monotonic() - t0 >= max_wall_seconds:
+                    reason = "budget_walltime"
+                    break
+                active_subs = any(b.get("status") in ("submitted", "running", "submitting") for b in st["branches"].values())
+                if not active_subs and not t_res.get("progressed"):
+                    # 有工作没完成、没人工等待、没在跑作业、且本轮零推进 → 明确停滞退出
+                    reason = "stalled"
+                    break
+                simulated = bool(st.get("simulated")) or bool(getattr(self.backend, "is_simulated", False))
+                if simulated:
+                    sleep_s = max(0.0, float(poll_interval))
+                else:
+                    # 真实集群强制最小 5 秒轮询间隔，防 SSH 风暴
+                    sleep_s = max(5.0, float(poll_interval)) if poll_interval else 5.0
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+        except Exception as e:  # noqa: BLE001 —— 任何未预期异常都必须写 wake_event.json 留痕退出
+            reason = "error"
+            err_msg = f"{type(e).__name__}: {e}"
+            try:
+                with led.edit() as s:
+                    s["status"] = "error"
+                    s["last_loop_error"] = err_msg
+            except Exception:  # noqa: BLE001
+                pass
+
+        if reason != "busy":
+            try:
+                with led.edit() as s:
+                    if reason in ("done", "done_with_failures"):
+                        s["status"] = "done"
+                    elif reason == "human_gate":
+                        s["status"] = "paused_gate"
+            except Exception:  # noqa: BLE001
+                pass
+
+        summary = self.synthesize(
+            project, run_id, write=(reason != "busy"),
+            write_note=(reason in ("done", "done_with_failures")),
+        )
+        if st is None:
+            try:
+                st = led.load()
+            except Exception:  # noqa: BLE001
+                st = {}
+        tid = (st or {}).get("task_id")
+        if tid and reason not in ("busy", "error"):
+            try:
+                update_current_pointers(
+                    project, tid, current_run=run_id,
+                    latest_verified_run=(run_id if summary["complete"] else None),
+                )
+                self._sync_remote_task_pointer(
+                    (st or {}).get("node") or "master", project, tid, run_id,
+                    run_id if summary["complete"] else None,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        wake: dict[str, Any] = {
+            "reason": reason, "project": project, "run_id": run_id,
+            "simulated": summary["simulated"], "complete": summary["complete"],
+            "gates": summary["open_gates"], "summary_groups": {
+                k: {"complete": g["complete"], "value_eV": g["value_eV"],
+                    "ranking_confidence": g["ranking_confidence"], "reasons": g["reasons"]}
+                for k, g in summary["groups"].items()
+            },
+            "run_dir": str(led.dir.resolve()),
+            "elapsed_seconds": round(time.monotonic() - t0, 3),
+            "ts": time.time(),
+        }
+        if err_msg:
+            wake["error"] = err_msg
+        if reason != "busy":
+            _atomic_write_json(led.dir / "wake_event.json", wake)
+        return wake
+
+
+def _write_reports(rdir: Path, summary: dict[str, Any], st: dict[str, Any], write_note: bool = False) -> None:
+    rdir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(rdir / "summary.json", summary)
+    # 每个分支一张「最终结果卡」：一眼看出该分支采用了哪个 attempt 或直接复用了哪份证据
+    v2 = st.get("dir_layout_version", 2) == 2 or is_v2_run_dir(rdir)
+    for bid, b in (st.get("branches") or {}).items():
+        ev = b.get("verified_evidence") or b.get("last_evidence") or {}
+        att = int(b.get("attempt") or 0)
+        bdir = (rdir / "work" / bid) if v2 else (rdir / bid)
+        card = {
+            "branch_id": bid, "group": b.get("group"), "stage": b.get("stage"),
+            "status": b.get("status"), "audit_class": b.get("audit_class"),
+            "adopted_attempt": (att if att > 0 and b.get("status") != "reused" else None),
+            "attempts_total": att,
+            "reused": bool(b.get("status") == "reused" or ev.get("reused")),
+            "reused_from": ev.get("reused_from"),
+            "job_id": b.get("job_id"), "energy_eV": ev.get("energy_ev"),
+            "energy_source": ev.get("energy_source"),
+            "outcar_path": ev.get("outcar_path"),
+            "updated_at": time.time(),
+        }
+        try:
+            _atomic_write_json(bdir / "branch_result.json", card)
+        except OSError:
+            pass
+
+    cols = [
+        "group", "branch_id", "slot_branch_id", "coeff", "is_reference", "energy_eV",
+        "energy_source", "status", "audit_class", "tot_mag_uB", "relax_static_mag_shift_uB",
+        "relax_static_dE_eV", "outcar_sha256", "outcar_path",
+    ]
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    for r in summary["rows"]:
+        w.writerow(r)
+    (rdir / "comparison.csv").write_text(buf.getvalue(), encoding="utf-8-sig", newline="\n")
+
+    manifest_files = []
+    for r in summary["rows"]:
+        op = r.get("outcar_path")
+        if op and Path(op).is_file():
+            manifest_files.append({
+                "branch_id": r["branch_id"], "outcar_path": op,
+                "outcar_sha256": _sha256_file(Path(op)), "recorded_sha256": r.get("outcar_sha256"),
+            })
+    _atomic_write_json(rdir / "manifest.json", {
+        "project": summary["project"], "run_id": summary["run_id"],
+        "contract": st.get("contract"), "contract_hash": summary["contract_hash"],
+        "simulated": summary["simulated"], "generated_at": summary["generated_at"],
+        "files": manifest_files,
+    })
+
+    lines: list[str] = [
+        f"# AgentCore 计算报告：{summary['project']} / {summary['run_id']}", "",
+    ]
+    if summary["simulated"]:
+        lines += ["> ⚠️ **本报告来自 SimulatedBackend 仿真闭环演示，所有数值均为合成数据，不是真实 DFT 结果！**", ""]
+    lines += [
+        f"- 契约物理指纹: `{summary['contract_hash']}`",
+        f"- 全部槽位完成并核验: `{summary['complete']}`；已核验/复用分支数: {summary['verified_or_reused_count']}",
+    ]
+    if summary["failed_branches"]:
+        lines.append(f"- 失败/终止分支: {', '.join(summary['failed_branches'])}")
+    lines += ["", "## 分组结算（仅静态或指定能量供给分支入算；want_static 弛豫能量绝不混入）", ""]
+    for gname, g in summary["groups"].items():
+        lines.append(f"### 组 `{gname}`（{g['mode']}）")
+        lines.append(f"- 完成度: `{g['complete']}` | 数值: **{g['value_eV'] if g['value_eV'] is not None else 'N/A'} eV**"
+                     + ("（部分/未齐，禁止作最终结论！）" if g["partial"] else ""))
+        lines.append(f"- 同组最小同系数差值: {g['min_peer_gap_eV']} eV | 排序置信度: **{g['ranking_confidence']}**")
+        for rs in g["reasons"]:
+            lines.append(f"- ⚠️ {rs}")
+        lines.append("")
+    lines += [
+        "## 逐分支能量与审计", "",
+        "| 组 | 分支 | 系数 | 能量(eV) | 能量来源 | 审计 | 弛豫→静态磁矩偏移(μB) | 弛豫→静态ΔE(eV) |",
+        "|---|---|---:|---:|---|---|---:|---:|",
+    ]
+    for r in summary["rows"]:
+        ms, de = r.get("relax_static_mag_shift_uB"), r.get("relax_static_dE_eV")
+        lines.append(f"| {r['group']} | {r['branch_id']} | {r['coeff']:g} | {r['energy_eV']} | {r['energy_source']} | "
+                     f"{r['status']}/{r['audit_class']} | {'' if ms is None else ms} | {'' if de is None else de} |")
+    lines += [
+        "", "---",
+        "知识成熟度说明：本报告为工程计算产物；长期结论须按 Vault 门禁以 `candidate` 片段进入，经人工核验后才可晋升。",
+    ]
+    (rdir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+    if write_note and not summary["simulated"]:
+        try:
+            try:
+                from ..vault_note import save_result_note
+            except ImportError:  # pragma: no cover
+                from matcalc.vault_note import save_result_note
+            note_rows = [(r["branch_id"], f"{r['energy_eV']} eV ({r['status']})") for r in summary["rows"]]
+            if note_rows:
+                save_result_note(
+                    project=st["project"], source_job=f"AgentCore:{summary['run_id']}",
+                    rows=note_rows,
+                    params_chain=[f"contract_hash={summary['contract_hash']}",
+                                  f"ENCUT={st['contract'].get('encut')}", f"ISMEAR={st['contract'].get('ismear')}",
+                                  f"U={st['contract'].get('u_map')}", f"u_source={st['contract'].get('u_source')}"],
+                    extra_experience=[
+                        f"组 {k}: value_eV={v['value_eV']}, ranking_confidence={v['ranking_confidence']}"
+                        for k, v in summary["groups"].items()
+                    ],
+                )
+        except Exception:  # noqa: BLE001
+            pass

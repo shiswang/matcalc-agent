@@ -6,7 +6,7 @@
 
 MatCalcAgent is an agent-agnostic [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for computational materials science. It exposes **63 deterministic tools** covering structure building (pymatgen / ASE), VASP input generation and validation, HPC job submission and monitoring, output parsing, property workflows (DOS, bands, EOS, Bader, optics, interfaces, NEB, XRD) and Materials Project thermodynamics. Any MCP client — Codex, Claude Code, Cursor or a custom agent — can use it.
 
-The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~17k lines of Python, a 333-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
+The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~22k lines of Python, a 397-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
 
 中文文档见下文。
 
@@ -86,6 +86,23 @@ matcalc-agent/
 - [x] **M5**：自动化闭环 —— workflow 状态机 + auto_submit 三态开关 + params_json 结构注入（08-27 摘冠：真实 POSCAR 注入 → 3712.master 自动 qsub 实演认证）
 
 **当前规模**：63 个 MCP 工具 · 离线回归 + CI · NEB 支持 IDPP · 会话 binding/outbox/CAS · MP 热力学栈 · AIMD 输入生成 · XRD 模拟
+
+### 自主计算层 AgentCore（可选，63 MCP 工具不变）
+
+在多分支批量计算（缺陷形成能、位点比较）需要跨天自跑、自动处理 SCF 振荡并严格核对 OUTCAR 实际协议时，可叠加 **`agent_core` 执行层**（设计文档 [`docs/agent_core_design.md`](docs/agent_core_design.md)，DSH 技能 [`skills/mat-autonomous-campaign/SKILL.md`](skills/mat-autonomous-campaign/SKILL.md)）：
+
+```bat
+REM 离线端到端演示（仿真后端，不连集群、不写仓库 outputs/）
+.venv\Scripts\python.exe scripts\agent_core.py demo
+REM 真实任务：先只读校验 spec，再后台跑「闸门唤醒」循环（遇人工闸门自动退出并写 wake_event.json）
+.venv\Scripts\python.exe scripts\agent_core.py validate-spec --spec spec.json
+.venv\Scripts\python.exe scripts\agent_core.py run --spec spec.json --poll-interval 60
+REM 重复测试目录治理：同一任务固定 task_id 自动聚族 r001/r002；随时查看与可逆清理旧批次
+.venv\Scripts\python.exe scripts\agent_core.py runs --project demo --task vac_task
+.venv\Scripts\python.exe scripts\agent_core.py cleanup --project demo --task vac_task --keep-last 3
+```
+
+热循环纯确定性 Python（零 LLM token），内建 MP 赝势/U 准则、OUTCAR 反解协议审计、SCF 三级阶梯与 CONTCAR 续算、自动派生统一静态、不可变 attempt 目录、提交超时认领防重、契约哈希绑定人工闸门；MCP 工具数仍为 **63**。
 
 ## 运行 MCP Server
 
@@ -270,7 +287,7 @@ workflow_status("<wf_id>", "NaCl_standard")
 .venv\Scripts\python.exe -m pytest tests\ -q
 ```
 
-GitHub Actions 自动跑同一套离线回归（当前实测 333 passed / 1 skipped），绿码才合入 main。
+GitHub Actions 自动跑同一套离线回归（当前实测 397 passed / 1 skipped），绿码才合入 main。
 
 ### 7. 长任务连续性与会话隔离
 
@@ -335,4 +352,3 @@ C:\Users\dell\.dsh-matcalc\
 本仓库代码采用 [MIT License](LICENSE)。第三方依赖各自遵循其原有许可证（pymatgen / ASE / mp-api / MCP SDK 等）。
 
 **不包含、也不分发**：VASP 可执行程序与 POTCAR 赝势库（受 VASP 许可约束）、`clusters.json` 集群配置、SSH 私钥与任何凭据——相关路径均已列入 `.gitignore`。使用者需自行取得相应授权并填写本地配置。
-

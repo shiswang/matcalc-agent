@@ -38,6 +38,7 @@
 - VASP 步骤默认**半自动**：生成输入 → 人工（或 `auto_submit`）提交 → OUTCAR 放回步骤目录 → `advance_workflow` 结算。
 - `auto_submit`：占位结构会被拒绝；需真实 POSCAR 注入。
 - `state.revision` 每次落盘 +1；并发写用 `advance_workflow(..., expected_revision=N)`。
+- **AgentCore 自主执行层**（`server/matcalc/agent_core/`，CLI `scripts/agent_core.py`，skill `mat-autonomous-campaign`）：面向多分支「弛豫→统一静态→组能量比较」的契约-证据闭环（OUTCAR 反解 U/POTCAR/NSW 审计、SCF/离子有界修复、闸门唤醒）。它**不注册 MCP 工具（保持 63）**、不改 `workflows.py` 的 `state.json`、不直写 Vault；账本默认在 `outputs/<project>/tasks/<task_id>/runs/<run_id>/ledger.json`（目录布局 v2：同一任务重复测试聚在 `tasks/<task_id>/runs/` 下，分支收在 `work/` 内；兼容读取旧 `agent_runs/`）。其查询接口 `status`/`plan` 必须只读，推进只能走显式 `tick`/`run`。设计见 `docs/agent_core_design.md`。
 
 ## 会话连续性（可选，DSH）
 

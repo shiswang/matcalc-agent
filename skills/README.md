@@ -18,6 +18,7 @@
 | Tools | `server/matcalc/` + `server/main.py` | 确定性原子操作 | 是（锁定 63） |
 | **Skills（本层）** | `skills/<name>/SKILL.md` | 任务导向的配方：组合哪些工具、什么顺序、注意什么 | **否** |
 | Workflow | `server/matcalc/workflows.py` 的 `WF_TEMPLATES` | 跨天的持久化状态机、幂等推进、报告笔记 | 否（3 个编排工具内） |
+| AgentCore（自主执行层） | `server/matcalc/agent_core/` + `scripts/agent_core.py` | 契约-证据双闭环、OUTCAR 协议审计、有界自修复、闸门唤醒（非 MCP 工具） | **否（仍为 63）** |
 
 ## 硬性约束（必须遵守）
 
@@ -82,6 +83,7 @@ metadata:
 |---|---|---|---|
 | [mat-ehull-stability](mat-ehull-stability/SKILL.md) | 0 K 凸包稳定性 / E_hull | `fetch_mp_structure`、`mp_phase_diagram`、`mp_reaction_energy` | `compute_ehull.py` |
 | [mat-diffusion-aimd](mat-diffusion-aimd/SKILL.md) | AIMD 轨迹 → 扩散系数与激活能 | `build_structure`、`make_supercell`、`generate_aimd_inputs`、`monitor_aimd` | `msd_diffusivity.py` |
+| [mat-autonomous-campaign](mat-autonomous-campaign/SKILL.md) | 多分支 VASP 自主闭环与闸门唤醒（调用 AgentCore 内核 `scripts/agent_core.py`） | 结构准备工具（仅编制 spec 阶段可选） | 复用仓库 `scripts/agent_core.py` |
 
 ## 能力缺口（想加但不该靠教程硬凑的）
 

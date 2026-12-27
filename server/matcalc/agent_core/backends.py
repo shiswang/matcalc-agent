@@ -1,0 +1,885 @@
+"""执行后端：SshBackend（真实 Torque/Slurm 双族幂等提交/批量轮询/原子回收）与 SimulatedBackend（离线闭环仿真）。
+
+隔离原则：
+- Engine 只调用本文件的窄接口，不直接拼 SSH；
+- SSH/SCP 前缀全部来自 server/remote.py 单点（ssh_prefix_for_node）；
+- 提交远端用远端 .job_id + 调度器精确作业名双重认领（SSH 超时后绝不盲目重投）；
+- 回收先落 .part 暂存目录，OUTCAR 到位并校验非空后才原子改名发布。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+try:
+    from .. import clusters as _clusters
+    from .contract import ProtocolContract
+    from .verify import parse_incar
+except ImportError:  # pragma: no cover
+    from matcalc import clusters as _clusters
+    from matcalc.agent_core.contract import ProtocolContract
+    from matcalc.agent_core.verify import parse_incar
+
+try:  # remote 位于 server/ 层（agent_core 的上上级包）
+    from ... import remote as _remote  # type: ignore[no-redef]
+except ImportError:  # pragma: no cover —— 包/脚本直跑回退
+    try:
+        from server import remote as _remote  # type: ignore[no-redef]
+    except ImportError:
+        import remote as _remote  # type: ignore[no-redef]
+
+
+ACTIVE_SLURM_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED", "REQUEUED", "RESIZING", "SPECIAL_EXIT"}
+
+
+def _sh_path(p: str) -> str:
+    """把远端路径转成安全 bash 片段，且保留 ~ 开头的 home 展开（用 "$HOME" 替代）。"""
+    s = str(p)
+    if s.startswith("~/"):
+        rest = s[2:]
+        return '"$HOME"' + "".join("/" + shlex.quote(seg) for seg in rest.split("/") if seg != "")
+    if s == "~":
+        return '"$HOME"'
+    if s.startswith("~"):
+        raise ValueError(f"不支持 ~user 形式的远端路径（防建目录与 scp 展开不一致），请写绝对路径或 ~/...: {s!r}")
+    return shlex.quote(s)
+
+
+def _assert_scp_remote_dir(remote_dir: str) -> None:
+    s = str(remote_dir)
+    if not re.fullmatch(r"[A-Za-z0-9_.~/]+", s) or s[1:].find("~") >= 0:
+        raise ValueError(f"远端 scp 目录含非安全字符（空格/引号/$/` 等一律拒绝）: {remote_dir!r}")
+
+
+def _job_script_name(node_cfg: dict[str, Any]) -> str:
+    return "job.sbatch" if str(node_cfg.get("scheduler", "slurm")).lower() == "slurm" else "job.pbs"
+
+
+def make_job_name(run_id: str, branch_id: str, attempt: int) -> str:
+    """跨 run/分支/attempt 唯一的 12 字符调度器作业名（字母开头，只含字母数字）。"""
+    h = hashlib.sha256(f"{run_id}|{branch_id}|{attempt}".encode("utf-8")).hexdigest()
+    return f"mc{h[:10]}"
+
+
+def remote_attempt_path(node_cfg: dict[str, Any], project: str, run_id: str, branch_id: str,
+                        attempt: int, task_id: Optional[str] = None) -> str:
+    """远程 attempt 目录：v2（给 task_id）与本地 tasks/<task>/runs/<run>/work/<branch>/a<N> 完全镜像。"""
+    if task_id:
+        try:
+            from .layout import remote_base_root, remote_branch_dir
+        except ImportError:  # pragma: no cover
+            from matcalc.agent_core.layout import remote_base_root, remote_branch_dir
+        base = remote_base_root(node_cfg)
+        return remote_branch_dir(base, project, task_id, run_id, branch_id, attempt=attempt)
+    workroot = str(node_cfg.get("workroot") or "~/matcalc").rstrip("/")
+    return f"{workroot}/matcalc_agent/{project}/{run_id}/{branch_id}/a{attempt}"
+
+
+class SshBackend:
+    """真实集群后端（构造时不发任何网络请求）。"""
+    is_simulated = False
+
+    def __init__(self, timeout: int = 120):
+        self.timeout = int(timeout)
+
+    def node_cfg(self, node_name: str) -> dict[str, Any]:
+        return dict(_clusters.get_node(node_name))
+
+    def potcar_mode(self, node_name: str) -> str:
+        cfg = self.node_cfg(node_name)
+        if cfg.get("potcar_mode"):
+            return str(cfg["potcar_mode"])
+        # Slurm 节点远端赝势库齐全（024 经验：上传大 POTCAR 会撑爆 home 配额），默认远端 cat；Torque 本地拼好上传
+        return "remote_cat" if str(cfg.get("scheduler", "slurm")).lower() == "slurm" else "local_upload"
+
+    def script_name(self, node_cfg: dict[str, Any]) -> str:
+        return _job_script_name(node_cfg)
+
+    def ensure_local_potcar(self, input_dir: os.PathLike | str,
+                            contract: ProtocolContract, species_order: list[str]) -> tuple[bool, str]:
+        lib = Path(_clusters.local_potcar_lib())
+        segs: list[bytes] = []
+        titel_syms: list[str] = []
+        for el in species_order:
+            variant = contract.potcar_for(el)
+            p = lib / variant / "POTCAR"
+            if not p.is_file():
+                return False, f"本地赝势库缺少目录 {variant}/POTCAR（{lib}）"
+            raw = p.read_bytes()
+            m = re.search(rb"TITEL\s*=\s*PAW_\S+\s+(\S+)", raw)
+            if not m:
+                return False, f"POTCAR 段缺 TITEL: {p}"
+            tname = m.group(1).decode("utf-8", "replace")
+            tsym = tname.split("_")[0]
+            if tsym != el:
+                return False, f"赝势目录 {variant} 内 TITEL 是 {tname}（{tsym}），与期望元素 {el} 不符"
+            if tname != variant:
+                return False, f"赝势目录 {variant} 内实际 TITEL 是 {tname}（文件内容与目录名不符）"
+            titel_syms.append(tsym)
+            segs.append(raw if raw.endswith(b"\n") else raw + b"\n")
+        if titel_syms != list(species_order):
+            return False, f"POTCAR 物种序 {titel_syms} 与 POSCAR {species_order} 不一致"
+        out_path = Path(input_dir) / "POTCAR"
+        tmp = out_path.with_name(f"POTCAR.{uuid.uuid4().hex[:6]}.tmp")
+        tmp.write_bytes(b"".join(segs))
+        os.replace(tmp, out_path)
+        return True, "ok"
+
+    def _ssh_options(self, node_cfg: dict[str, Any], for_stdin: bool = False) -> list[str]:
+        args = list(_remote.ssh_prefix_for_node(node_cfg, scp=False))
+        if for_stdin:
+            args = [a for a in args if a != "-n"]
+            args.append("-T")
+        return args
+
+    def _run_remote(self, node_cfg: dict[str, Any], remote_cmd: str, timeout: Optional[int] = None,
+                    stdin_script: Optional[str] = None) -> dict[str, Any]:
+        to = int(timeout or self.timeout)
+        cmd = self._ssh_options(node_cfg, for_stdin=stdin_script is not None) + [str(node_cfg["host"]), remote_cmd]
+        try:
+            kw: dict[str, Any] = {"capture_output": True, "timeout": to}
+            if stdin_script is not None:
+                kw["input"] = stdin_script.encode("utf-8")
+            p = subprocess.run(cmd, **kw)
+            return {
+                "exit": p.returncode,
+                "stdout": (p.stdout or b"").decode("utf-8", "replace"),
+                "stderr": (p.stderr or b"").decode("utf-8", "replace"),
+            }
+        except subprocess.TimeoutExpired:
+            return {"exit": 124, "stdout": "", "stderr": f"SSH 超时（>{to}s）"}
+        except Exception as e:  # noqa: BLE001
+            return {"exit": 1, "stdout": "", "stderr": f"SSH 异常: {e}"}
+
+    def _scp_upload(self, node_cfg: dict[str, Any], local_path: Path, remote_dir: str) -> tuple[int, str]:
+        _assert_scp_remote_dir(remote_dir)
+        scp = _remote.ssh_prefix_for_node(node_cfg, scp=True)
+        dest = f"{node_cfg['host']}:{remote_dir}/{local_path.name}"
+        try:
+            p = subprocess.run(scp + [str(local_path), dest], capture_output=True, timeout=self.timeout + 60)
+            return p.returncode, ((p.stdout or b"") + (p.stderr or b"")).decode("utf-8", "replace")[-500:]
+        except Exception as e:  # noqa: BLE001
+            return 1, str(e)
+
+    def _scp_download(self, node_cfg: dict[str, Any], remote_file: str, local_file: Path) -> tuple[int, str]:
+        _assert_scp_remote_dir(remote_file)
+        scp = _remote.ssh_prefix_for_node(node_cfg, scp=True)
+        src = f"{node_cfg['host']}:{remote_file}"
+        try:
+            p = subprocess.run(scp + [src, str(local_file)], capture_output=True, timeout=self.timeout + 120)
+            return p.returncode, ((p.stdout or b"") + (p.stderr or b"")).decode("utf-8", "replace")[-500:]
+        except Exception as e:  # noqa: BLE001
+            return 1, str(e)
+
+    def upload_inputs(self, node_name: str, input_dir: os.PathLike | str,
+                      remote_attempt_dir: str, script_name: str) -> tuple[bool, str]:
+        cfg = self.node_cfg(node_name)
+        d = Path(input_dir)
+        r = self._run_remote(cfg, f"mkdir -p {_sh_path(remote_attempt_dir)}")
+        if r["exit"] != 0:
+            return False, f"远端建目录失败: {r['stderr'][:200] or r['stdout'][:200]}"
+        files = ["INCAR", "KPOINTS", "POSCAR", script_name]
+        if (d / "POTCAR").is_file():
+            files.append("POTCAR")
+        for fn in files:
+            local_p = d / fn
+            if not local_p.is_file():
+                return False, f"本地待上传文件不存在 {local_p}"
+            rc, msg = self._scp_upload(cfg, local_p, remote_attempt_dir)
+            if rc != 0:
+                return False, f"上传 {fn} 失败 (rc={rc}): {msg}"
+        return True, "ok"
+
+    def submit_job(self, node_name: str, remote_attempt_dir: str, script_name: str,
+                   job_name: str, species_variants: list[str], potcar_mode: str,
+                   meta: Optional[dict[str, Any]] = None) -> tuple[bool, str]:
+        """远端幂等提交：.job_id 文件 + 队列精确作业名认领；支持远端 cat POTCAR 并核 TITEL 数。"""
+        cfg = self.node_cfg(node_name)
+        scheduler = str(cfg.get("scheduler", "slurm")).lower()
+        for v in species_variants:
+            if not re.fullmatch(r"[A-Za-z0-9_]+", str(v)):
+                return False, f"非法赝势目录名（含特殊字符）: {v!r}"
+        rdir = _sh_path(remote_attempt_dir)
+        jn = re.sub(r"[^A-Za-z0-9-]", "", job_name)
+        lines = [
+            "set -u",
+            f"D={rdir}",
+            'mkdir -p "$D" || { echo "MKDIR_FAIL"; exit 2; }',
+            'cd "$D" || exit 2',
+            # 远端原子目录锁：同一 attempt 目录的「查重→提交→写 .job_id」严格串行
+            "locked=0",
+            "i=0",
+            "while [ $i -lt 45 ]; do",
+            "  if mkdir .submit_lock 2>/dev/null; then locked=1; break; fi",
+            "  sleep 1",
+            "  i=$((i + 1))",
+            "done",
+            'if [ "$locked" -ne 1 ]; then echo "SUBMIT_LOCK_BUSY"; exit 9; fi',
+            "trap 'rmdir .submit_lock 2>/dev/null || true' EXIT HUP INT TERM",
+            'if [ -s .job_id ]; then',
+            '  echo "EXISTING $(cat .job_id)"',
+            "  exit 0",
+            "fi",
+        ]
+        if scheduler == "slurm":
+            lines += [
+                f'JN="{jn}"',
+                'FOUND=$(squeue -h -o \'%i|%j\' -n "$JN" 2>/dev/null | awk -F\'|\' -v jn="$JN" \'$2 == jn {print $1; exit}\')',
+                'if [ -n "$FOUND" ]; then',
+                '  printf "%s\\n" "$FOUND" > .job_id.tmp.$$ && mv -f .job_id.tmp.$$ .job_id || { echo "WRITE_JID_FAIL"; exit 8; }',
+                '  echo "ADOPTED $FOUND"',
+                "  exit 0",
+                "fi",
+                # sacct 近期记账认领：覆盖 sbatch 后短寿任务迅速离队、.job_id 尚未来得及写就超时的场景
+                'FOUND=$(sacct -X -n -P --name="$JN" --format=JobIDRaw,JobName%40 2>/dev/null | awk -F\'|\' -v jn="$JN" \'$2 == jn {print $1; exit}\')',
+                'if [ -n "$FOUND" ]; then',
+                '  printf "%s\\n" "$FOUND" > .job_id.tmp.$$ && mv -f .job_id.tmp.$$ .job_id || { echo "WRITE_JID_FAIL"; exit 8; }',
+                '  echo "ADOPTED $FOUND"',
+                "  exit 0",
+                "fi",
+            ]
+        else:
+            lines += [
+                f'JN="{jn}"',
+                'FOUND=$(qstat -a 2>/dev/null | awk -v jn="$JN" \'$4 == jn {print $1; exit}\')',
+                'if [ -n "$FOUND" ]; then',
+                '  printf "%s\\n" "$FOUND" > .job_id.tmp.$$ && mv -f .job_id.tmp.$$ .job_id || { echo "WRITE_JID_FAIL"; exit 8; }',
+                '  echo "ADOPTED $FOUND"',
+                "  exit 0",
+                "fi",
+            ]
+
+        if potcar_mode == "remote_cat":
+            lib = cfg.get("remote_potcar_lib") or cfg.get("local_potcar_lib")
+            if not lib:
+                return False, "SUBMIT_REJECTED: remote_cat 模式但 clusters.json 未配置节点远端赝势库路径"
+            lib_sh = _sh_path(str(lib))
+            vlist = " ".join(shlex.quote(v) for v in species_variants)
+            exp_csv = ",".join(species_variants)
+            lines += [
+                f"LIB={lib_sh}",
+                'TMP_POT="POTCAR.tmp."$$',
+                ': > "$TMP_POT"',
+                f"for v in {vlist}; do",
+                '  if [ ! -s "$LIB/$v/POTCAR" ]; then echo "MISSING_POTCAR $v"; rm -f "$TMP_POT"; exit 3; fi' ,
+                '  cat "$LIB/$v/POTCAR" >> "$TMP_POT"',
+                "done",
+                'NT=$(grep -c TITEL "$TMP_POT" || true)',
+                f'if [ "$NT" -ne {len(species_variants)} ]; then echo "TITEL_COUNT_MISMATCH $NT"; rm -f "$TMP_POT"; exit 4; fi',
+                # 核对 POTCAR 每段完整变体名与期望 variants 序列完全一致（防裸 Fe 混入 Fe_pv）
+                'GOTV=$(awk -v want="' + str(len(species_variants)) + '" \'BEGIN{s="";m=0} /TITEL/{if(m<want){if(m>0)s=s ",";t="";for(i=1;i<=NF;i++){if($i=="="){t=$(i+2);break}};s=s t;m++}} END{print s}\' "$TMP_POT")',
+                f'if [ "$GOTV" != "{exp_csv}" ]; then echo "TITEL_VARIANT_MISMATCH $GOTV"; rm -f "$TMP_POT"; exit 4; fi',
+                'mv -f "$TMP_POT" POTCAR',
+            ]
+
+        sq = shlex.quote(script_name)
+        if scheduler == "slurm":
+            lines += [
+                f'OUT=$(sbatch --parsable {sq} 2>&1) || {{ echo "SBATCH_ERR $OUT"; exit 5; }}',
+                'JID=$(printf "%s" "$OUT" | tail -n 1 | tr -d "[:space:]")',
+                'JID=${JID%%;*}',
+            ]
+        else:
+            lines += [
+                f'OUT=$(qsub {sq} 2>&1) || {{ echo "QSUB_ERR $OUT"; exit 5; }}',
+                'JID=$(printf "%s\\n" "$OUT" | tail -n 1 | tr -d "[:space:]")',
+            ]
+        lines += [
+            'if [ -z "$JID" ]; then echo "EMPTY_JOBID $OUT"; exit 6; fi',
+            'printf "%s\\n" "$JID" > .job_id.tmp.$$ && mv -f .job_id.tmp.$$ .job_id || { echo "WRITE_JID_FAIL"; exit 7; }',
+            'echo "SUBMITTED $JID"',
+        ]
+        script = "\n".join(lines) + "\n"
+        r = self._run_remote(cfg, r"tr -d '\r' | bash -s", stdin_script=script)
+        for raw_ln in (r["stdout"] or "").splitlines():
+            ln = raw_ln.strip()
+            for tag in ("SUBMITTED", "ADOPTED", "EXISTING"):
+                if ln.startswith(tag + " ") and ln.split()[1]:
+                    return True, ln.split(None, 1)[1].strip()
+        if r["exit"] == 124:
+            return False, f"SUBMIT_TIMEOUT_124: {r['stderr'][:200]}"
+        err_tail = (r["stderr"] or r["stdout"] or "")[-300:]
+        if r["exit"] == 255 and re.search(r"Connection|timed out|reset|kex_exchange", err_tail, re.I):
+            return False, f"SUBMIT_TRANSPORT_UNCERTAIN: {err_tail}"
+        # 确定性远端拒绝（sbatch 报参数错、缺赝势、TITEL 不符、权限错等）
+        out_tail = (r["stdout"] or "")[-200:]
+        return False, f"SUBMIT_REJECTED rc={r['exit']}: {(err_tail + ' ' + out_tail).strip()[:300]}"
+
+    def poll_jobs(self, node_name: str, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """一次 SSH 批量查询该节点全部作业（Slurm 用 squeue+sacct，Torque 用 qstat）。"""
+        if not items:
+            return {}
+        cfg = self.node_cfg(node_name)
+        scheduler = str(cfg.get("scheduler", "slurm")).lower()
+        clean_items = []
+        for it in items:
+            raw_jid = str(it.get("job_id", ""))
+            base_jid = raw_jid.split(".")[0] if "." in raw_jid and scheduler == "slurm" and raw_jid.split(".")[0].isdigit() else raw_jid
+            jid = re.sub(r"[^0-9A-Za-z_]" if scheduler == "slurm" else r"[^0-9A-Za-z_.]", "", base_jid)
+            clean_items.append((it["branch_id"], raw_jid, jid))
+        jids_unique = sorted({c[2] for c in clean_items if c[2]})
+        if not jids_unique:
+            return {}
+
+        info: dict[str, tuple[str, str]] = {}
+        if scheduler == "slurm":
+            id_csv = ",".join(jids_unique)
+            # 用 -u "$(id -un)" 查当前用户活跃作业，避免已离队作业触发 squeue -j Invalid job id 退出码 1 而阻断 sacct
+            script = (
+                'SQ=$(squeue -h -o \'%i|%T\' -u "$(id -un)" 2>/dev/null) || { echo "POLL_SQUEUE_FAIL"; exit 21; }\n'
+                f'SA=$(sacct -X -n -P -j "{id_csv}" --format=JobIDRaw,State,ExitCode 2>/dev/null) || {{ echo "POLL_SACCT_FAIL"; exit 22; }}\n'
+                'printf "%s\\n" "$SQ" | awk -F"|" \'{if(length($1)>0) print "S|" $1 "|" $2 "|"}\'\n'
+                'printf "%s\\n" "$SA" | '
+                "awk -F'|' '{split($2,a,\" \"); print \"A|\" $1 \"|\" a[1] \"|\" $3}'\n"
+            )
+            r = self._run_remote(cfg, r"tr -d '\r' | bash -s", stdin_script=script)
+            if r["exit"] != 0:
+                # 网络抖动查询失败：全部按 active 处理（下轮再查，绝不误判失败重投）
+                return {c[0]: {"state": "POLL_UNREACHABLE", "active": True, "done": False, "failed": False} for c in clean_items}
+            sq_map: dict[str, str] = {}
+            sacct_map: dict[str, tuple[str, str]] = {}
+            for ln in (r["stdout"] or "").splitlines():
+                p = ln.strip().split("|")
+                if len(p) >= 3 and p[0] == "S":
+                    sq_map.setdefault(p[1], p[2])
+                elif len(p) >= 4 and p[0] == "A":
+                    sacct_map.setdefault(p[1], (p[2], p[3]))
+            now = time.time()
+            for bid, raw_jid, jid in clean_items:
+                if jid in sq_map:
+                    st = sq_map[jid].split()[0]
+                    if st in ACTIVE_SLURM_STATES:
+                        info[bid] = ("S_ACTIVE", st)
+                    elif st == "COMPLETED":
+                        info[bid] = ("OK", st)
+                    else:
+                        info[bid] = ("FAIL", st)
+                    continue
+                if jid in sacct_map:
+                    st, ec = sacct_map[jid]
+                    if st == "COMPLETED" and ec in ("0:0", "0.0", ""):
+                        info[bid] = ("OK", f"{st}|{ec}")
+                    elif st in ACTIVE_SLURM_STATES:
+                        info[bid] = ("S_ACTIVE", st + "|")
+                    else:
+                        info[bid] = ("FAIL", f"{st}|{ec}")
+                else:
+                    # sacct 延迟未入账：若提交未满 120 秒视为仍在运行；否则按离队处理由 OUTCAR 终审
+                    it_ref = next((x for x in items if x["branch_id"] == bid), {})
+                    sub_ts = float(it_ref.get("submitted_ts") or now)
+                    if now - sub_ts < 120:
+                        info[bid] = ("S_ACTIVE", "PENDING_ACCOUNTING|")
+                    else:
+                        # Slurm 有记账系统：超宽限期后两边都查不到不盲目当完成，交人工判断（可选手动重下）
+                        info[bid] = ("NOTFOUND", "NOT_FOUND_IN_SCHEDULER|")
+            out: dict[str, dict[str, Any]] = {}
+            for bid, (kind, payload) in info.items():
+                st, _, ec = payload.partition("|")
+                if kind == "S_ACTIVE":
+                    out[bid] = {"state": st, "active": True, "done": False, "failed": False, "exit_code": ""}
+                elif kind == "OK":
+                    out[bid] = {"state": "COMPLETED", "active": False, "done": True, "failed": False, "exit_code": ec}
+                elif kind == "NOTFOUND":
+                    out[bid] = {"state": "NOT_FOUND_IN_SCHEDULER", "active": False, "done": False, "failed": True, "exit_code": ""}
+                else:
+                    out[bid] = {"state": st or "FAILED", "active": False, "done": False, "failed": True, "exit_code": ec}
+            return out
+
+        # Torque/PBS：qstat -f 批量查在队列的 job_state
+        id_args = " ".join(shlex.quote(j) for j in jids_unique)
+        script = f'for j in {id_args}; do s=$(qstat -f "$j" 2>/dev/null | awk \'/job_state =/ {{print $3; exit}}\'); echo "T|$j|${{s:-GONE}}"; done\n'
+        r = self._run_remote(cfg, r"tr -d '\r' | bash -s", stdin_script=script)
+        if r["exit"] != 0:
+            return {c[0]: {"state": "POLL_UNREACHABLE", "active": True, "done": False, "failed": False} for c in clean_items}
+        tmap: dict[str, str] = {}
+        for ln in (r["stdout"] or "").splitlines():
+            p = ln.strip().split("|")
+            if len(p) == 3 and p[0] == "T":
+                tmap[p[1]] = p[2]
+        out = {}
+        for bid, _raw, jid in clean_items:
+            st = tmap.get(jid, "GONE")
+            if st in ("Q", "R", "E", "W", "T", "H"):
+                out[bid] = {"state": st, "active": True, "done": False, "failed": False, "exit_code": ""}
+            else:
+                out[bid] = {"state": "GONE", "active": False, "done": True, "failed": False, "exit_code": ""}
+        return out
+
+    def collect_outputs(self, node_name: str, remote_dir: str, local_collected_dir: os.PathLike | str) -> tuple[bool, str]:
+        """下载到 .part 暂存目录，OUTCAR 非空后原子发布目录；已存在目标则拒绝覆盖。"""
+        cfg = self.node_cfg(node_name)
+        target = Path(local_collected_dir)
+        if target.exists():
+            return False, f"目标回收目录已存在，拒绝覆盖（不可变 attempt 原则）: {target}"
+        staging = target.with_name(f"{target.name}.part.{uuid.uuid4().hex[:8]}")
+        staging.mkdir(parents=True, exist_ok=False)
+        required = ["OUTCAR"]
+        optional = ["vasp.out", "CONTCAR", "OSZICAR", "INCAR", "POSCAR", "KPOINTS"]
+        try:
+            for fn in required + optional:
+                rc, msg = self._scp_download(cfg, f"{remote_dir}/{fn}", staging / fn)
+                if rc != 0:
+                    (staging / fn).unlink(missing_ok=True)
+            outcar = staging / "OUTCAR"
+            if not outcar.is_file() or outcar.stat().st_size == 0:
+                shutil.rmtree(staging, ignore_errors=True)
+                return False, "下载的 OUTCAR 不存在或为 0 字节（可能作业未完成或路径不对）"
+            import json as _json
+            (staging / "download_complete.json").write_text(_json.dumps({
+                "files": sorted(p.name for p in staging.iterdir() if p.is_file()),
+                "ts": time.time(),
+            }, ensure_ascii=False), encoding="utf-8")
+            os.rename(staging, target)
+            return True, str(target)
+        except Exception as e:  # noqa: BLE001
+            shutil.rmtree(staging, ignore_errors=True)
+            return False, f"回收异常: {e}"
+
+    def cancel_jobs(self, node_name: str, job_ids: list[str]) -> tuple[bool, str]:
+        clean = []
+        for j in job_ids or []:
+            s = str(j).strip()
+            if re.fullmatch(r"[0-9A-Za-z_.]+", s):
+                clean.append(s)
+        if not clean:
+            return True, "无可取消的有效作业号"
+        cfg = self.node_cfg(node_name)
+        cmd_name = "scancel" if str(cfg.get("scheduler", "slurm")).lower() == "slurm" else "qdel"
+        remote_cmd = f"{cmd_name} " + " ".join(shlex.quote(x) for x in clean)
+        r = self._run_remote(cfg, remote_cmd)
+        return (r["exit"] == 0), f"{cmd_name} rc={r['exit']} {(r['stderr'] or r['stdout'] or '')[:200]}"
+
+    def trash_remote_run(self, node_name: str, remote_run_dir: str) -> tuple[bool, str]:
+        """把远端整个 run 目录用 mv 移入 <project>/_trash/<task>/（不 rm -rf，可逆可恢复）。
+
+        安全护栏：路径必须含 /runs/ 与项目段，拒绝传入工作根目录等宽泛路径。
+        """
+        if "/runs/" not in remote_run_dir or "/tasks/" not in remote_run_dir:
+            return False, f"拒绝移动非任务批次目录（必须含 /tasks/.../runs/）: {remote_run_dir}"
+        _assert_scp_remote_dir(remote_run_dir)
+        src = remote_run_dir.rstrip("/")
+        before_tasks = src.split("/tasks/")[0]
+        task_id = src.split("/tasks/")[1].split("/")[0]
+        trash_parent = f"{before_tasks}/_trash/{task_id}"
+        dest = f"{trash_parent}/{src.rsplit('/', 1)[-1]}.{int(time.time())}"
+        script = "\n".join([
+            "set -u",
+            f"SRC={_sh_path(src)}",
+            f"TP={_sh_path(trash_parent)}",
+            f"DEST={_sh_path(dest)}",
+            'if [ ! -d "$SRC" ]; then echo "TRASH_ABSENT_OK"; exit 0; fi',
+            'mkdir -p "$TP" || { echo "TRASH_MKDIR_FAIL"; exit 5; }',
+            'mv "$SRC" "$DEST" || { echo "TRASH_MV_FAIL"; exit 6; }',
+            'echo "TRASHED_OK $DEST"',
+            "",
+        ])
+        cfg = self.node_cfg(node_name)
+        r = self._run_remote(cfg, r"tr -d '\r' | bash -s", stdin_script=script)
+        ok = r["exit"] == 0 and ("TRASHED_OK" in (r["stdout"] or "") or "TRASH_ABSENT_OK" in (r["stdout"] or ""))
+        return ok, ((r["stdout"] or "") + (r["stderr"] or ""))[-300:]
+
+    def maintain_remote_task_links(self, node_name: str, project: str, task_id: str,
+                                   current_run: Optional[str] = None,
+                                   latest_verified_run: Optional[str] = None) -> tuple[bool, str]:
+        """在远端任务家目录维护文本 CURRENT.json 与 latest/latest_verified 软链接（best-effort）。"""
+        import json as _json
+        try:
+            from .layout import remote_run_dir, remote_base_root
+        except ImportError:  # pragma: no cover
+            from matcalc.agent_core.layout import remote_run_dir, remote_base_root
+        cfg = self.node_cfg(node_name)
+        tdir = remote_run_dir(remote_base_root(cfg), project, task_id, None)
+        cur_payload = _json.dumps({
+            "current_run": current_run, "latest_verified_run": latest_verified_run,
+            "updated_at": time.time(),
+        }, separators=(",", ":"))
+        lines = [
+            "set -u",
+            f"TD={_sh_path(tdir)}",
+            'mkdir -p "$TD/runs" || { echo "LINK_MKDIR_FAIL"; exit 5; }',
+            'TMPJ="$TD/CURRENT.json.tmp.$$"',
+            f"printf '%s\\n' '{cur_payload}' > \"$TMPJ\" && mv -f \"$TMPJ\" \"$TD/CURRENT.json\"",
+        ]
+        if current_run:
+            cur_rel = f"runs/{current_run}"
+            lines.append(f'(cd "$TD" && ln -sfn {shlex.quote(cur_rel)} latest) || true')
+        if latest_verified_run:
+            lv_rel = f"runs/{latest_verified_run}"
+            lines.append(f'(cd "$TD" && ln -sfn {shlex.quote(lv_rel)} latest_verified) || true')
+        lines.append('echo "LINKS_OK"')
+        r = self._run_remote(cfg, r"tr -d '\r' | bash -s", stdin_script="\n".join(lines) + "\n")
+        ok = r["exit"] == 0 and "LINKS_OK" in (r["stdout"] or "")
+        return ok, (r["stdout"] or r["stderr"] or "")[-200:]
+
+    def vacuum_remote_run(self, node_name: str, remote_run_dir: str) -> tuple[bool, str]:
+        """远端瘦身：仅删除已确认不在跑的运行目录下的 WAVECAR/CHGCAR 重文件，保留全部 OUTCAR/输入/日志。"""
+        if "/runs/" not in remote_run_dir:
+            return False, f"拒绝瘦身非运行批次目录: {remote_run_dir}"
+        _assert_scp_remote_dir(remote_run_dir)
+        script = "\n".join([
+            "set -u",
+            f"RUN={_sh_path(remote_run_dir.rstrip('/'))}",
+            'if [ ! -d "$RUN" ]; then echo "VAC_ABSENT_OK"; exit 0; fi',
+            'for d in "$RUN"/work/*/*; do',
+            '  [ -d "$d" ] || continue',
+            '  rm -f "$d/WAVECAR" "$d/CHGCAR"',
+            "done",
+            'echo "VAC_OK"',
+            "",
+        ])
+        cfg = self.node_cfg(node_name)
+        r = self._run_remote(cfg, r"tr -d '\r' | bash -s", stdin_script=script)
+        ok = r["exit"] == 0 and ("VAC_OK" in (r["stdout"] or "") or "VAC_ABSENT_OK" in (r["stdout"] or ""))
+        return ok, ((r["stdout"] or "") + (r["stderr"] or ""))[-200:]
+
+
+# ═══════════════════════ 离线仿真后端 ═══════════════════════
+
+class SimulatedBackend:
+    """离线集群仿真：模拟远端文件系统、调度器状态机与 VASP OUTCAR（全部输出标记 simulated=True）。
+
+    behaviors: {branch_id: [第1个attempt结局, 第2个attempt结局, ...]}，结局可取：
+      "ok" / "scf_fail" / "ionic_fail" / "u_corrupt" / "crash" / "oom" / "timeout" / "single_core"
+      或 dict，如 {"kind": "ok", "mag_offset": 2.5, "finish_polls": 1}。
+    """
+    is_simulated = True
+
+    def __init__(self, node_cfg: Optional[dict[str, Any]] = None,
+                 behaviors: Optional[dict[str, Any]] = None,
+                 energy_table: Optional[dict[str, Any]] = None,
+                 potcar_mode: str = "local_upload",
+                 timeout_once_dirs: Optional[set[str]] = None):
+        self._node_cfg = node_cfg or {
+            "scheduler": "slurm", "queue": "simq", "max_ppn": 48,
+            "vasp_exe": "vasp_std", "vasp_setup": "module load vasp",
+            "workroot": "/sim/home", "notes": [],
+        }
+        self.behaviors = behaviors or {}
+        self.energy_table = energy_table or {}
+        self._potcar_mode = potcar_mode
+        self.remote_fs: dict[str, dict[str, bytes]] = {}
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.jobs_by_dir: dict[str, str] = {}
+        self.submit_calls = 0
+        self.actual_sbatch_count = 0
+        self.poll_calls = 0
+        self.cancel_calls = 0
+        self.trashed_remote_dirs: list[str] = []
+        self.vacuumed_remote_dirs: list[str] = []
+        self._seq = 0
+        self.timeout_once_dirs = set(timeout_once_dirs or set())
+        self.timeout_seen: set[str] = set()
+        self.submitted_remote_dirs: list[str] = []
+
+    def script_name(self, node_cfg: dict[str, Any]) -> str:
+        return _job_script_name(node_cfg)
+
+    def node_cfg(self, node_name: str) -> dict[str, Any]:
+        return dict(self._node_cfg)
+
+    def potcar_mode(self, node_name: str) -> str:
+        return self._potcar_mode
+
+    def ensure_local_potcar(self, input_dir: os.PathLike | str,
+                            contract: ProtocolContract, species_order: list[str]) -> tuple[bool, str]:
+        d = Path(input_dir)
+        lines = [f"TITEL  = PAW_PBE {contract.potcar_for(el)} SIMULATED_PLACEHOLDER" for el in species_order]
+        (d / "POTCAR").write_text("# SIMULATED POTCAR PLACEHOLDER - NEVER USE FOR REAL VASP\n" + "\n".join(lines) + "\n",
+                                  encoding="utf-8")
+        return True, "simulated"
+
+    def upload_inputs(self, node_name: str, input_dir: os.PathLike | str,
+                      remote_attempt_dir: str, script_name: str) -> tuple[bool, str]:
+        d = Path(input_dir)
+        snap: dict[str, bytes] = {}
+        for p in d.iterdir():
+            if p.is_file():
+                snap[p.name] = p.read_bytes()
+        self.remote_fs.setdefault(remote_attempt_dir, {}).update(snap)
+        return True, "ok"
+
+    def _outcome_for(self, branch_id: str, attempt: int) -> dict[str, Any]:
+        seq = self.behaviors.get(branch_id)
+        if not seq:
+            return {"kind": "ok"}
+        if isinstance(seq, (str, dict)):
+            seq = [seq]
+        item = seq[min(max(0, int(attempt) - 1), len(seq) - 1)]
+        return {"kind": item} if isinstance(item, str) else dict(item)
+
+    def submit_job(self, node_name: str, remote_attempt_dir: str, script_name: str,
+                   job_name: str, species_variants: list[str], potcar_mode: str,
+                   meta: Optional[dict[str, Any]] = None) -> tuple[bool, str]:
+        self.submit_calls += 1
+        self.submitted_remote_dirs.append(remote_attempt_dir)
+        rfs = self.remote_fs.setdefault(remote_attempt_dir, {})
+        if potcar_mode == "remote_cat":
+            plines = [f"TITEL  = PAW_PBE {v} SIMULATED" for v in species_variants]
+            rfs["POTCAR"] = ("\n".join(plines) + "\n").encode("utf-8")
+
+        # 幂等认领：已有 .job_id 绝不重复 sbatch
+        if ".job_id" in rfs:
+            return True, rfs[".job_id"].decode("utf-8").strip()
+
+        # 模拟“远端 sbatch 成功但本地 SSH 响应超时”的崩溃窗口
+        if remote_attempt_dir in self.timeout_once_dirs and remote_attempt_dir not in self.timeout_seen:
+            self.timeout_seen.add(remote_attempt_dir)
+            self._seq += 1
+            jid = f"{10000 + self._seq}.sim"
+            self._register_job(jid, remote_attempt_dir, job_name, script_name, meta or {})
+            rfs[".job_id"] = (jid + "\n").encode("utf-8")
+            return False, "SUBMIT_TIMEOUT_124: simulated dropped response after sbatch accepted"
+
+        self._seq += 1
+        jid = f"{10000 + self._seq}.sim"
+        self._register_job(jid, remote_attempt_dir, job_name, script_name, meta or {})
+        rfs[".job_id"] = (jid + "\n").encode("utf-8")
+        self.actual_sbatch_count += 1
+        return True, jid
+
+    def _register_job(self, jid: str, remote_dir: str, job_name: str, script_name: str,
+                      meta: dict[str, Any]) -> None:
+        self.jobs[jid] = {
+            "job_id": jid, "job_name": job_name, "remote_dir": remote_dir,
+            "branch_id": meta.get("branch_id", "unknown"), "stage": meta.get("stage", "relax"),
+            "attempt": int(meta.get("attempt", 1)), "ppn": int(meta.get("ppn", 16)),
+            "contract_dict": meta.get("contract") or ProtocolContract().to_dict(),
+            "polls": 0, "script_name": script_name,
+        }
+        self.jobs_by_dir[remote_dir] = jid
+
+    def poll_jobs(self, node_name: str, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        self.poll_calls += 1
+        out: dict[str, dict[str, Any]] = {}
+        for it in items:
+            bid = it["branch_id"]
+            jid = str(it.get("job_id", ""))
+            job = self.jobs.get(jid)
+            if not job:
+                out[bid] = {"state": "MISSING", "active": False, "done": False, "failed": True, "exit_code": "1:0"}
+                continue
+            job["polls"] += 1
+            if job.get("cancelled"):
+                out[bid] = {"state": "CANCELLED", "active": False, "done": False, "failed": True, "exit_code": "0:15"}
+                continue
+            outcome = self._outcome_for(job["branch_id"], job["attempt"])
+            job["outcome"] = outcome
+            finish_polls = int(outcome.get("finish_polls", 1))
+            if job["polls"] < finish_polls:
+                out[bid] = {"state": "RUNNING", "active": True, "done": False, "failed": False, "exit_code": ""}
+                continue
+            kind = outcome.get("kind", "ok")
+            if kind in ("oom", "timeout", "slurm_failed"):
+                st_map = {"oom": "OUT_OF_MEMORY", "timeout": "TIMEOUT", "slurm_failed": "FAILED"}
+                out[bid] = {"state": st_map[kind], "active": False, "done": False, "failed": True, "exit_code": "1:0"}
+            else:
+                out[bid] = {"state": "COMPLETED", "active": False, "done": True, "failed": False, "exit_code": "0:0"}
+        return out
+
+    def collect_outputs(self, node_name: str, remote_dir: str, local_collected_dir: os.PathLike | str) -> tuple[bool, str]:
+        target = Path(local_collected_dir)
+        if target.exists():
+            return False, f"目标回收目录已存在: {target}"
+        jid = self.jobs_by_dir.get(remote_dir)
+        if not jid:
+            return False, f"仿真远端目录无作业: {remote_dir}"
+        job = self.jobs[jid]
+        rfs = self.remote_fs[remote_dir]
+        outcar_text = _synth_outcar(job, rfs, self.energy_table, self.behaviors)
+        staging = target.with_name(f"{target.name}.part.{uuid.uuid4().hex[:8]}")
+        staging.mkdir(parents=True, exist_ok=False)
+        try:
+            (staging / "OUTCAR").write_text(outcar_text, encoding="utf-8", newline="\n")
+            (staging / "vasp.out").write_text(f" running {job['ppn']} mpi-ranks\n(SIMULATED)\n", encoding="utf-8")
+            (staging / "OSZICAR").write_text("SIMULATED\n", encoding="utf-8")
+            for fn in ("INCAR", "POSCAR", "KPOINTS"):
+                if fn in rfs:
+                    (staging / fn).write_bytes(rfs[fn])
+            if int(job.get("attempt", 1)) >= 1 and job["stage"] == "relax":
+                pos = (rfs.get("POSCAR") or b"").decode("utf-8", "replace")
+                (staging / "CONTCAR").write_text(_perturbed_contcar(pos, job["branch_id"]), encoding="utf-8")
+            (staging / "download_complete.json").write_text('{"simulated": true}', encoding="utf-8")
+            os.rename(staging, target)
+            return True, str(target)
+        except Exception as e:  # noqa: BLE001
+            shutil.rmtree(staging, ignore_errors=True)
+            return False, str(e)
+
+    def cancel_jobs(self, node_name: str, job_ids: list[str]) -> tuple[bool, str]:
+        self.cancel_calls += 1
+        for jid in job_ids or []:
+            if str(jid) in self.jobs:
+                self.jobs[str(jid)]["cancelled"] = True
+        return True, "simulated cancelled"
+
+    def trash_remote_run(self, node_name: str, remote_run_dir: str) -> tuple[bool, str]:
+        self.trashed_remote_dirs.append(remote_run_dir)
+        prefix = remote_run_dir.rstrip("/") + "/"
+        for k in list(self.remote_fs.keys()):
+            if k.startswith(prefix):
+                self.remote_fs[k + ".trashed"] = self.remote_fs.pop(k)
+        return True, "simulated trashed"
+
+    def vacuum_remote_run(self, node_name: str, remote_run_dir: str) -> tuple[bool, str]:
+        self.vacuumed_remote_dirs.append(remote_run_dir)
+        prefix = remote_run_dir.rstrip("/") + "/"
+        for dkey, fmap in list(self.remote_fs.items()):
+            if dkey.startswith(prefix):
+                fmap.pop("WAVECAR", None)
+                fmap.pop("CHGCAR", None)
+        return True, "simulated vacuumed"
+
+
+def _perturbed_contcar(poscar_text: str, branch_id: str) -> str:
+    try:
+        from pymatgen.io.vasp import Poscar
+        p = Poscar.from_str(poscar_text)
+        st = p.structure.copy()
+        for i, site in enumerate(st):
+            fc = site.frac_coords.copy()
+            fc[0] = (fc[0] + 0.001 * ((i % 3) + 1)) % 1.0
+            site.frac_coords = fc
+        try:
+            from ..structures import _to_vasp5_poscar
+        except ImportError:
+            from matcalc.structures import _to_vasp5_poscar
+        return _to_vasp5_poscar(st)
+    except Exception:  # noqa: BLE001
+        return poscar_text
+
+
+def _synth_outcar(job: dict[str, Any], rfs: dict[str, bytes],
+                  energy_table: dict[str, Any], behaviors: dict[str, Any]) -> str:
+    from pymatgen.io.vasp import Poscar
+    outcome = job.get("outcome") or {"kind": "ok"}
+    kind = outcome.get("kind", "ok")
+    pos_text = (rfs.get("POSCAR") or b"").decode("utf-8", "replace")
+    st = Poscar.from_str(pos_text).structure
+    species_order = [el.symbol for el in st.composition.elements]
+    # 按 POSCAR 第 6 行取块序，避免 composition.elements 排序与 POSCAR 块序不同
+    plines = [ln.strip() for ln in pos_text.splitlines() if ln.strip()]
+    if len(plines) >= 7 and all(x.isalpha() for x in plines[5].split()):
+        species_order = plines[5].split()
+    comp = st.composition
+    counts = [int(round(comp[el])) for el in species_order]
+    natoms = sum(counts)
+
+    contract = ProtocolContract.from_dict(job["contract_dict"])
+    inc = parse_incar((rfs.get("INCAR") or b"").decode("utf-8", "replace"))
+    nsw = int(float(inc.get("NSW", "200").split()[0]))
+
+    variants = [contract.potcar_for(el) for el in species_order]
+    if kind == "wrong_potcar_variant":
+        variants = [v[:-3] if v.endswith("_pv") else v for v in variants]
+
+    uu = _parse_incar_floats(inc.get("LDAUU", "")) or [float(contract.u_map.get(el, 0.0)) for el in species_order]
+    if kind == "u_corrupt":
+        if len(uu) >= 2:
+            uu = uu[1:] + uu[:1]
+        else:
+            uu = [u + 2.0 for u in uu]
+    uu_str = "  ".join(f"{u:.1f}" for u in uu)
+    l_lines = "\n".join(f"   TITEL  = PAW_PBE {v} 06Sep2000" for v in variants)
+
+    ismear = inc.get("ISMEAR", str(contract.ismear))
+    encut = inc.get("ENCUT", str(contract.encut))
+    ivdw = inc.get("IVDW", str(contract.ivdw or 11))
+    lmaxmix = inc.get("LMAXMIX", str(contract.u_vectors(species_order)["LMAXMIX"]))
+
+    bid = job["branch_id"]
+    et = energy_table.get(bid)
+    if et is None and bid.endswith("__static"):
+        par_et = energy_table.get(bid[: -len("__static")])
+        if isinstance(par_et, dict):
+            et = par_et.get("static")
+    if isinstance(et, dict):
+        target_e = float(et.get(job["stage"], -100.0))
+    elif et is not None:
+        target_e = float(et)
+    else:
+        target_e = -100.0 - (sum(ord(c) for c in bid) % 97) * 0.137
+
+    base_mag = _parse_incar_floats(inc.get("MAGMOM", ""))
+    if not base_mag or len(base_mag) != natoms:
+        base_mag = [3.8 if el in ("Mn", "Fe", "Co", "Ni", "Cr", "V") else 0.0 for el in species_order for _ in range(counts[species_order.index(el)])]
+    m_off = float(outcome.get("mag_offset", 0.0))
+
+    lines = [
+        f" VASP.6.6.0  (SIMULATED OUTCAR - branch={bid} attempt={job['attempt']})",
+        l_lines,
+        f" running on {int(job['ppn'])} total cores",
+        f"   ISMEAR =  {ismear} ;   SIGMA  =   0.05",
+        f"   ENCUT  =  {float(str(encut).split()[0]):.1f} eV",
+        f"   IVDW   =  {ivdw}",
+        f"   LMAXMIX =  {lmaxmix}",
+        " k-points           NKPTS =       13 k-points in BZ",
+        f"   NSW    =   {nsw}",
+        f"   LDAUU =  {uu_str}",
+    ]
+    n_blocks = max(1, min(nsw if nsw > 0 else 1, 6))
+    scf_fail = kind == "scf_fail"
+    ionic_fail = kind == "ionic_fail"
+    crash = kind == "crash"
+
+    for b in range(n_blocks):
+        lines.append(f" Iteration   {b + 1}(  1)  trialset 1")
+        # scf_fail 让前段收敛而最后一段不收敛（专测末段 Iteration 规则）；ionic_fail 电子全程收敛仅离子未收敛
+        if not crash and not (scf_fail and b == n_blocks - 1):
+            lines.append(" aborting loop because EDIFF is reached")
+        else:
+            lines.append(f" DAV:   60    {target_e:.8f}")
+        lines += [
+            " POSITION                                       TOTAL-FORCE (eV/Angst)",
+            " -----------------------------------------------------------------------------------",
+        ]
+        for a in range(natoms):
+            lines.append(f"  {a*1.0:.6f} 0.0000 0.0000   0.0001 0.0001 0.0001")
+        lines += [
+            " -----------------------------------------------------------------------------------",
+            "    total drift:                                0.000       0.000       0.000",
+            f"  free  energy   TOTEN  =      {target_e + (n_blocks - 1 - b) * 0.02:.8f} eV",
+            f"  energy  without entropy=     {target_e - 0.01:.3f}  energy(sigma->0) =     {target_e:.8f}",
+        ]
+    if not (scf_fail or crash or ionic_fail):
+        lines.append(" reached required accuracy - stopping structural energy minimisation")
+
+    lines += [
+        " magnetization (x)",
+        " # of ion       s       p       d       tot",
+        " ------------------------------------------",
+    ]
+    for a, m in enumerate(base_mag):
+        mm = m + m_off
+        lines.append(f" {a + 1:4d}        0.000   0.000   {mm:6.3f}   {mm:6.3f}")
+    lines.append(" ---------------------------------------------------------")
+
+    if crash:
+        lines.append(" Segmentation fault (core dumped) -- SIMULATED CRASH")
+    else:
+        lines.append(" General timing and accounting informations for this job:")
+    return "\n".join(lines) + "\n"
+
+
+def _parse_incar_floats(raw: str) -> list[float]:
+    out: list[float] = []
+    for tok in (raw or "").split():
+        if "*" in tok:
+            n_s, v_s = tok.split("*", 1)
+            try:
+                out.extend([float(v_s)] * int(float(n_s)))
+            except ValueError:
+                pass
+        else:
+            try:
+                out.append(float(tok))
+            except ValueError:
+                pass
+    return out
