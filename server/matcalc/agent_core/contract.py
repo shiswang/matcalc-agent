@@ -149,6 +149,33 @@ class ProtocolContract:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def for_branch(self, branch: Optional[dict[str, Any]] = None) -> "ProtocolContract":
+        """返回该分支实际生效的契约。非参考态分支恒返回主契约本身（零偏差）；
+        参考态分支（如 O2/N2 分子参考）允许按 reference_mode='molecule' 或显式 ref_*
+        覆盖 k 点/展宽并关闭 +U，同时仍锁定 ENCUT/IVDW/POTCAR/scheme/ISPIN。
+        """
+        if not branch or not branch.get("is_reference"):
+            return self
+        mode = branch.get("reference_mode")
+        has_explicit = any(branch.get(k) is not None for k in ("ref_kpoints_grid", "ref_ismear", "ref_sigma"))
+        if not mode and not has_explicit:
+            return self
+        d = self.to_dict()
+        if mode == "molecule":
+            d["kpoints_grid"] = [1, 1, 1]
+            d["ismear"] = 0
+            d["sigma"] = 0.01
+            d["u_map"] = {}
+            d["ldau_l"] = {}
+            d["u_source"] = "none"
+        if branch.get("ref_kpoints_grid") is not None:
+            d["kpoints_grid"] = [int(x) for x in branch["ref_kpoints_grid"]]
+        if branch.get("ref_ismear") is not None:
+            d["ismear"] = int(branch["ref_ismear"])
+        if branch.get("ref_sigma") is not None:
+            d["sigma"] = float(branch["ref_sigma"])
+        return ProtocolContract.from_dict(d)
+
     def resolved_potcar(self) -> dict[str, str]:
         merged: dict[str, str] = {}
         keys = set(MP_POTCAR_MAP) | set(self.potcar)
@@ -223,7 +250,8 @@ class ProtocolContract:
         return 680 if str(self.scheme).lower().startswith("r2scan") else 520
 
     def validate(self, species_order: Optional[list[str]] = None,
-                 anions: Optional[list[str]] = None) -> list[Finding]:
+                 anions: Optional[list[str]] = None,
+                 allowed_u_elements: Optional[set[str]] = None) -> list[Finding]:
         out: list[Finding] = []
         if self.scheme not in ("GGA", "r2SCAN"):
             out.append(make_finding("error", "SCHEME_INVALID", f"scheme 须为 GGA 或 r2SCAN，收到 {self.scheme!r}"))
@@ -264,14 +292,15 @@ class ProtocolContract:
                 out.append(make_finding("error", "LDAUL_INVALID", f"元素 {el} 的 ldau_l={lv} 非法（只允许 -1/2/3）"))
 
         if species_order is not None:
+            u_scope = set(allowed_u_elements) if allowed_u_elements is not None else set(species_order)
             for el in (self.u_map or {}):
-                if el not in species_order:
+                if el not in u_scope:
                     out.append(make_finding("error", "U_ELEMENT_NOT_IN_STRUCTURE",
-                                           f"u_map 中的元素 {el} 不在当前结构物种 {species_order} 中", element=el))
+                                           f"u_map 中的元素 {el} 不在当前结构物种 {sorted(u_scope)} 中", element=el))
             for el in (self.ldau_l or {}):
-                if el not in species_order:
+                if el not in u_scope:
                     out.append(make_finding("error", "LDAUL_ELEMENT_NOT_IN_STRUCTURE",
-                                           f"ldau_l 中的元素 {el} 不在当前结构物种 {species_order} 中", element=el))
+                                           f"ldau_l 中的元素 {el} 不在当前结构物种 {sorted(u_scope)} 中", element=el))
 
         for el, u in (self.u_map or {}).items():
             if float(u) != 0.0 and self.l_channel_for(el) == -1:
@@ -324,9 +353,10 @@ class ProtocolContract:
                     out.append(make_finding("error", "MP_U_SOURCE_NOT_OFFICIAL",
                                            f"align_mp=True 时 u_source 必须为 mp_official，收到 {self.u_source}"))
             else:
-                # 非氧化物/氟化物（如硫化物 FeSO4 含 S）：MP 方案不加 U
+                # 非氧化物/氟化物（如硫化物 FeSO4 含 S）：仅对该分支真实含有的 MP 元素报错，
+                # 避免纯元素/分子参考分支（如 N2）因主契约里的 Mn U 被误判。
                 for el in nonzero_u:
-                    if el in MP_U_VALUES:
+                    if el in MP_U_VALUES and el in species_order:
                         out.append(make_finding("error", "MP_U_ANION_MISMATCH",
                                                f"MP 的 {el} U 仅适用于纯氧化物/氟化物，当前阴离子含 {sorted(anion_set)}",
                                                element=el))

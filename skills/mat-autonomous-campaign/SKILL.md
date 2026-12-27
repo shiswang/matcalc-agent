@@ -43,7 +43,7 @@ metadata:
 先用确定性 MCP 工具准备结构（如 `mcp__matcalc__build_structure` / `edit_structure` / `fetch_mp_structure`），再把 canonical POSCAR 写入 `branches[i].poscar_path` 或直接写 `poscar_text`。
 
 字段约定：
-- `project`（必填，项目名，产物只落 `server/outputs/<project>/` 下）、`node`（集群别名，如 `"bkzhang"`、`"master"`）、`ppn`（默认 16）、`mem_gb`（Slurm 内存，默认 `max(16, ppn)`）、`auto_submit`（默认 `false`）。
+- `project`（必填，项目名，产物只落 `server/outputs/<project>/` 下）、`node`（集群别名，如 `"bkzhang"`、`"master"`）、`ppn`（默认 16）、`mem_gb`（Slurm 内存，默认 `max(16, ppn)`）、`auto_submit`（默认 `false`）、`use_vasp6`（可选，切到节点的 `vasp6_exe`/`vasp6_setup`）。
 - **目录聚族（重要）**：`task_id` 表示**同一个科研问题**（如 `"024_Ovac"`），同一个问题反复测一定要固定同一个 `task_id`；`label` 给这次测试起个人类可读小名（如 `"baseline"`、`"fix_ldau"`）；`run_id` 可省略——省略时任务家自动顺序分配 `r001/r002/...`（也可显式给 `v_base` 这类名字；若 `run_id` 已存在且 spec 变了会拒绝覆盖，让你换或省略 `run_id` 自动开新批次）。
 - `contract`（对接 MP 示例）：
   ```json
@@ -60,15 +60,18 @@ metadata:
 - `branches`（每个分支）：
   - `id`（唯一，只用安全字符）、`stage`（`"relax"` 或 `"static"`）、`want_static`（relax 默认 `true`：收敛后自动派生 `NSW=0, IBRION=-1, ISIF=2, ICHARG=2, ISTART=0` 的静态子分支，结算**只用静态能量**）。
   - `group`：比较组名。**不同化学计量体系的参考项只有在同一反应方程里才放同一 `group` 和 `coeff`**。
-  - `coeff`：组结算值 $E_{\text{group}} = \sum_i \nu_i E_i$ 的化学计量系数。例如 O 空位形成能 $E_f = E_{\text{缺陷}} - E_{\text{母体}} + \frac{1}{2}E_{\text{O}_2}$：缺陷分支 `coeff: 1.0`、母体 `coeff: -1.0`、O₂ 参考 `coeff: 0.5` 且 `"is_reference": true`。若只比较同系数位点的能量大小与排序，`coeff` 全填 `1.0`。
+  - `coeff`：组结算值 $E_{\text{group}} = \sum_i \nu_i E_i$ 的化学计量系数。例如 O 空位形成能 $E_f = E_{\text{缺陷}} - E_{\text{母体}} + \frac{1}{2}E_{\text{O}_2}$：缺陷分支 `coeff: 1.0`、母体 `coeff: -1.0`、O₂ 参考 `coeff: 0.5` 且 `"is_reference": true, "reference_mode": "molecule"`（分子参考自动用 Γ `1×1×1`、`ISMEAR=0`、`SIGMA=0.01`、关闭 `+U`，同时锁定 `ENCUT`/`IVDW`/`POTCAR`）。
+  - `equations`（可选顶层字段，推荐用于多位点共享同一母体与 O₂/N₂ 参考态）：`{"Ef_A": {"site_A": 1.0, "parent": -1.0, "O2": 0.5}, "Ef_B": {"site_B": 1.0, "parent": -1.0, "O2": 0.5}}`；母体和参考态只跑一次，自动只取静态子分支能量，并在同化学计量族内做 `<0.1 eV` 置信度检查。
   - `group_modes`（可选顶层字段）：`{"<group>": "mean"}` 可把某组改为取平均。
   - `existing_outcar`（可选分支字段）：给本地已有 OUTCAR 路径，跳过提交直接做 OUTCAR 协议审计并参与本组结算。
 
-### 2. 离线校验（必做，零副作用）
+### 2. 离线校验与集群只读体检（必做，零副作用）
 
 ```powershell
 $env:PYTHONIOENCODING='utf-8'
 .\.venv\Scripts\python.exe scripts\agent_core.py validate-spec --spec server\outputs\<project>\spec_<run_id>.json
+# 真实提交前建议先做一次只读集群体检（不建目录、不交作业）
+.\.venv\Scripts\python.exe scripts\agent_core.py doctor --node bkzhang
 ```
 
 退出判据：退出码 `0` 且 stdout 单行 JSON 的 `"ok": true`（`contract_hash` 非空）。

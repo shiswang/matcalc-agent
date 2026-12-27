@@ -6,7 +6,7 @@
 
 MatCalcAgent is an agent-agnostic [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for computational materials science. It exposes **63 deterministic tools** covering structure building (pymatgen / ASE), VASP input generation and validation, HPC job submission and monitoring, output parsing, property workflows (DOS, bands, EOS, Bader, optics, interfaces, NEB, XRD) and Materials Project thermodynamics. Any MCP client — Codex, Claude Code, Cursor or a custom agent — can use it.
 
-The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~22k lines of Python, a 397-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
+The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~22k lines of Python, a 403-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
 
 中文文档见下文。
 
@@ -94,8 +94,9 @@ matcalc-agent/
 ```bat
 REM 离线端到端演示（仿真后端，不连集群、不写仓库 outputs/）
 .venv\Scripts\python.exe scripts\agent_core.py demo
-REM 真实任务：先只读校验 spec，再后台跑「闸门唤醒」循环（遇人工闸门自动退出并写 wake_event.json）
+REM 真实任务：先只读校验 spec 与集群体检，再后台跑「闸门唤醒」循环（遇人工闸门自动退出并写 wake_event.json）
 .venv\Scripts\python.exe scripts\agent_core.py validate-spec --spec spec.json
+.venv\Scripts\python.exe scripts\agent_core.py doctor --node bkzhang
 .venv\Scripts\python.exe scripts\agent_core.py run --spec spec.json --poll-interval 60
 REM 重复测试目录治理：同一任务固定 task_id 自动聚族 r001/r002；随时查看与可逆清理旧批次
 .venv\Scripts\python.exe scripts\agent_core.py runs --project demo --task vac_task
@@ -287,7 +288,7 @@ workflow_status("<wf_id>", "NaCl_standard")
 .venv\Scripts\python.exe -m pytest tests\ -q
 ```
 
-GitHub Actions 自动跑同一套离线回归（当前实测 397 passed / 1 skipped），绿码才合入 main。
+GitHub Actions 自动跑同一套离线回归（当前实测 403 passed / 1 skipped），绿码才合入 main。
 
 ### 7. 长任务连续性与会话隔离
 

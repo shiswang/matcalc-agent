@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import re
@@ -104,8 +105,15 @@ class SshBackend:
         return _job_script_name(node_cfg)
 
     def ensure_local_potcar(self, input_dir: os.PathLike | str,
-                            contract: ProtocolContract, species_order: list[str]) -> tuple[bool, str]:
-        lib = Path(_clusters.local_potcar_lib())
+                            contract: ProtocolContract, species_order: list[str],
+                            node_cfg: Optional[dict[str, Any]] = None,
+                            use_vasp6: bool = False) -> tuple[bool, str]:
+        lib_str = None
+        if use_vasp6 and node_cfg and node_cfg.get("local_potcar_lib_vasp6"):
+            cand = Path(str(node_cfg["local_potcar_lib_vasp6"]))
+            if cand.is_dir():
+                lib_str = str(cand)
+        lib = Path(lib_str or _clusters.local_potcar_lib())
         segs: list[bytes] = []
         titel_syms: list[str] = []
         for el in species_order:
@@ -143,10 +151,19 @@ class SshBackend:
     def _run_remote(self, node_cfg: dict[str, Any], remote_cmd: str, timeout: Optional[int] = None,
                     stdin_script: Optional[str] = None) -> dict[str, Any]:
         to = int(timeout or self.timeout)
-        cmd = self._ssh_options(node_cfg, for_stdin=stdin_script is not None) + [str(node_cfg["host"]), remote_cmd]
+        use_stdin = stdin_script is not None
+        eff_cmd = remote_cmd
+        if stdin_script is not None and remote_cmd == r"tr -d '\r' | bash -s":
+            norm = stdin_script.replace("\r\n", "\n").replace("\r", "\n")
+            b64 = base64.b64encode(norm.encode("utf-8")).decode("ascii")
+            # 常规脚本用 base64 经命令参数直传并保持 ssh -n，根除 Windows OpenSSH 管道写 0 字节的坑
+            if len(b64) <= 6000:
+                eff_cmd = f"printf '%s' '{b64}' | base64 -d | bash -s"
+                use_stdin = False
+        cmd = self._ssh_options(node_cfg, for_stdin=use_stdin) + [str(node_cfg["host"]), eff_cmd]
         try:
             kw: dict[str, Any] = {"capture_output": True, "timeout": to}
-            if stdin_script is not None:
+            if use_stdin and stdin_script is not None:
                 kw["input"] = stdin_script.encode("utf-8")
             p = subprocess.run(cmd, **kw)
             return {
@@ -540,6 +557,178 @@ class SshBackend:
         ok = r["exit"] == 0 and ("VAC_OK" in (r["stdout"] or "") or "VAC_ABSENT_OK" in (r["stdout"] or ""))
         return ok, ((r["stdout"] or "") + (r["stderr"] or ""))[-200:]
 
+    def doctor(self, node_name: str, use_vasp6: bool = False) -> dict[str, Any]:
+        """只读集群体检：不建目录、不交作业、不写账本，一次 SSH 核查通道/时钟/调度器/VASP/赝势库。"""
+        try:
+            from .policy import DEFAULT_QUARANTINED_VASP_NODES
+            from .inputs import node_needs_ld_library
+        except ImportError:  # pragma: no cover
+            from matcalc.agent_core.policy import DEFAULT_QUARANTINED_VASP_NODES
+            from matcalc.agent_core.inputs import node_needs_ld_library
+
+        errors: list[str] = []
+        warnings: list[str] = []
+        checks: dict[str, Any] = {}
+        try:
+            cfg = self.node_cfg(node_name)
+        except Exception as e:  # noqa: BLE001
+            return {
+                "ok": False, "node": node_name, "scheduler": None, "potcar_mode": None,
+                "quarantined": False, "clock_skew_seconds": None,
+                "checks": {}, "errors": [f"节点配置读取失败: {e}"], "warnings": [],
+            }
+
+        scheduler = str(cfg.get("scheduler", "slurm")).lower()
+        pmode = self.potcar_mode(node_name)
+        quarantined = (node_name in DEFAULT_QUARANTINED_VASP_NODES) or bool(cfg.get("vasp_quarantined"))
+        if quarantined:
+            warnings.append(f"节点 {node_name} 位于 VASP 批处理隔离名单（历史 SIGSEGV），提交需人工闸门确认")
+
+        exe = (cfg.get("vasp6_exe") if use_vasp6 and cfg.get("vasp6_exe") else None) or str(cfg.get("vasp_exe") or "vasp_std")
+        mpirun_cmd = (cfg.get("vasp6_mpirun") if use_vasp6 and cfg.get("vasp6_mpirun") else None) or "mpirun"
+        setup = (cfg.get("vasp6_setup") if use_vasp6 and cfg.get("vasp6_setup") else None) or str(cfg.get("vasp_setup") or "")
+        workroot = str(cfg.get("workroot") or "~/matcalc").rstrip("/")
+        queue = str(cfg.get("queue") or "")
+        remote_pot_lib = cfg.get("remote_potcar_lib") or cfg.get("local_potcar_lib")
+        checks["require_ld_library"] = node_needs_ld_library(cfg)
+        checks["use_vasp6"] = bool(use_vasp6)
+        checks["vasp_exe"] = exe
+
+        if pmode == "local_upload":
+            try:
+                loc_lib = Path(_clusters.local_potcar_lib())
+                if loc_lib.is_dir():
+                    cnt = sum(1 for p in loc_lib.iterdir() if p.is_dir() and (p / "POTCAR").is_file())
+                    checks["local_potcar_count"] = cnt
+                    checks["potcar_sample_O"] = (loc_lib / "O" / "POTCAR").is_file()
+                    checks["potcar_sample_Na_pv"] = (loc_lib / "Na_pv" / "POTCAR").is_file()
+                    if cnt == 0:
+                        errors.append(f"本地赝势库目录为空: {loc_lib}")
+                else:
+                    errors.append(f"本地赝势库目录不存在: {loc_lib}")
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"读取本地赝势库配置失败: {e}")
+        elif not remote_pot_lib:
+            errors.append("remote_cat 模式但 clusters.json 未配置节点 remote_potcar_lib / local_potcar_lib")
+
+        lines = [
+            "set -u",
+            'echo "DOCTOR_OK=1"',
+            'echo "HOSTNAME=$(hostname 2>/dev/null || true)"',
+            'echo "USER=$(id -un 2>/dev/null || true)"',
+            'echo "EPOCH=$(date +%s 2>/dev/null || true)"',
+            f"WR={_sh_path(workroot)}",
+            'if [ -d "$WR" ]; then echo "WORKROOT_EXIST=1"; DF_TARGET="$WR"; else echo "WORKROOT_EXIST=0"; DF_TARGET="$HOME"; fi',
+            'echo "DF_AVAIL=$(df -h "$DF_TARGET" 2>/dev/null | awk \'NR==2 {print $4}\')"',
+            "{",
+        ]
+        if setup:
+            lines.append(f"  {setup}")
+        lines += [
+            "} >/dev/null 2>&1 || true",
+            f"VEXE={_sh_path(exe)}",
+            'if [ -x "$VEXE" ] || command -v "$VEXE" >/dev/null 2>&1; then echo "VASP_OK=1"; else echo "VASP_OK=0"; fi',
+            f"MCMD={_sh_path(mpirun_cmd)}",
+            'if [ -x "$MCMD" ] || command -v "$MCMD" >/dev/null 2>&1; then echo "MPIRUN_OK=1"; else echo "MPIRUN_OK=0"; fi',
+        ]
+        if pmode == "remote_cat" and remote_pot_lib:
+            lines += [
+                f"PLIB={_sh_path(str(remote_pot_lib))}",
+                'if [ -d "$PLIB" ]; then',
+                '  echo "POTCAR_LIB_EXIST=1"',
+                '  PCNT=$(find "$PLIB" -maxdepth 2 -name POTCAR -type f 2>/dev/null | wc -l | tr -d "[:space:]")',
+                '  echo "POTCAR_COUNT=$PCNT"',
+                '  [ -s "$PLIB/O/POTCAR" ] && echo "POTCAR_SAMPLE_O=1" || echo "POTCAR_SAMPLE_O=0"',
+                '  [ -s "$PLIB/Na_pv/POTCAR" ] && echo "POTCAR_SAMPLE_NA_PV=1" || echo "POTCAR_SAMPLE_NA_PV=0"',
+                "else",
+                '  echo "POTCAR_LIB_EXIST=0"',
+                '  echo "POTCAR_COUNT=0"',
+                "fi",
+            ]
+        if scheduler == "slurm":
+            lines += [
+                'if squeue -h -o \'%i|%T\' -u "$(id -un)" >/dev/null 2>&1; then echo "SQUEUE_OK=1"; else echo "SQUEUE_OK=0"; fi',
+                'if sacct -X -n -P -j 0 --format=JobIDRaw,State,ExitCode >/dev/null 2>&1; then echo "SACCT_OK=1"; else echo "SACCT_OK=0"; fi',
+            ]
+            if queue:
+                lines.append(f"echo \"SINFO_SUMMARY=$(sinfo -h -p {shlex.quote(queue)} -o '%P %a %t %C' 2>/dev/null | head -n 5 | tr '\\n' ';')\"")
+        else:
+            lines += [
+                'if qstat -B >/dev/null 2>&1 || qstat >/dev/null 2>&1; then echo "QSTAT_OK=1"; else echo "QSTAT_OK=0"; fi',
+                'echo "MEM_AVAIL_GB=$(free -g 2>/dev/null | awk \'/^Mem:/ {print $7}\')"',
+            ]
+
+        local_now = time.time()
+        r = self._run_remote(cfg, r"tr -d '\r' | bash -s", timeout=30, stdin_script="\n".join(lines) + "\n")
+        if r["exit"] != 0:
+            errors.append(f"SSH 远端执行失败 (exit={r['exit']}): {(r['stderr'] or r['stdout'] or '')[:240]}")
+            return {
+                "ok": False, "node": node_name, "scheduler": scheduler, "potcar_mode": pmode,
+                "quarantined": quarantined, "clock_skew_seconds": None,
+                "checks": checks, "errors": errors, "warnings": warnings,
+            }
+
+        kv: dict[str, str] = {}
+        for raw_ln in (r["stdout"] or "").splitlines():
+            if "=" in raw_ln:
+                k, _, v = raw_ln.strip().partition("=")
+                if k:
+                    kv[k] = v
+
+        if kv.get("DOCTOR_OK") != "1":
+            errors.append("远端未回传 DOCTOR_OK=1（疑似 base64/bash 通道异常或被登录脚本截断）")
+
+        checks["hostname"] = kv.get("HOSTNAME")
+        checks["user"] = kv.get("USER")
+        checks["workroot_exist"] = kv.get("WORKROOT_EXIST") == "1"
+        checks["df_avail"] = kv.get("DF_AVAIL")
+        checks["vasp_ok"] = kv.get("VASP_OK") == "1"
+        checks["mpirun_ok"] = kv.get("MPIRUN_OK") == "1"
+
+        skew: Optional[float] = None
+        if kv.get("EPOCH") and kv["EPOCH"].isdigit():
+            skew = round(float(int(kv["EPOCH"])) - local_now, 1)
+            if abs(skew) > 60:
+                warnings.append(f"远端与本机时钟偏差 {skew:+.0f}s（tar 解包须用 -m 忽略 mtime）")
+
+        if not checks["vasp_ok"]:
+            errors.append(f"远端未找到可执行 VASP: {exe}")
+        if not checks["mpirun_ok"]:
+            errors.append(f"远端未找到可执行 mpirun: {mpirun_cmd}")
+        if not checks["workroot_exist"]:
+            warnings.append(f"远端工作根目录尚未创建（首次提交时会自动 mkdir -p）: {workroot}")
+
+        if pmode == "remote_cat" and remote_pot_lib:
+            checks["potcar_lib_exist"] = kv.get("POTCAR_LIB_EXIST") == "1"
+            checks["potcar_count"] = int(kv["POTCAR_COUNT"]) if (kv.get("POTCAR_COUNT") or "").isdigit() else 0
+            checks["potcar_sample_O"] = kv.get("POTCAR_SAMPLE_O") == "1"
+            checks["potcar_sample_Na_pv"] = kv.get("POTCAR_SAMPLE_NA_PV") == "1"
+            if not checks["potcar_lib_exist"] or checks["potcar_count"] == 0:
+                errors.append(f"远端 POTCAR 库不可用或为空: {remote_pot_lib}")
+
+        if scheduler == "slurm":
+            checks["squeue_ok"] = kv.get("SQUEUE_OK") == "1"
+            checks["sacct_ok"] = kv.get("SACCT_OK") == "1"
+            checks["sinfo_summary"] = kv.get("SINFO_SUMMARY", "")
+            if not checks["squeue_ok"]:
+                errors.append("Slurm squeue 查询失败")
+            if not checks["sacct_ok"]:
+                errors.append("Slurm sacct 记账查询失败（无法可靠认领已离队作业）")
+        else:
+            checks["qstat_ok"] = kv.get("QSTAT_OK") == "1"
+            if (kv.get("MEM_AVAIL_GB") or "").isdigit():
+                checks["mem_avail_gb"] = int(kv["MEM_AVAIL_GB"])
+                if checks["mem_avail_gb"] < 40:
+                    warnings.append(f"节点可用内存仅 {checks['mem_avail_gb']} GB，注意控制并发作业数")
+            if not checks["qstat_ok"]:
+                errors.append("Torque/PBS qstat 查询失败")
+
+        return {
+            "ok": not errors, "node": node_name, "scheduler": scheduler, "potcar_mode": pmode,
+            "quarantined": quarantined, "clock_skew_seconds": skew,
+            "checks": checks, "errors": errors, "warnings": warnings,
+        }
+
 
 # ═══════════════════════ 离线仿真后端 ═══════════════════════
 
@@ -790,6 +979,7 @@ def _synth_outcar(job: dict[str, Any], rfs: dict[str, bytes],
     l_lines = "\n".join(f"   TITEL  = PAW_PBE {v} 06Sep2000" for v in variants)
 
     ismear = inc.get("ISMEAR", str(contract.ismear))
+    sigma = inc.get("SIGMA", str(contract.sigma))
     encut = inc.get("ENCUT", str(contract.encut))
     ivdw = inc.get("IVDW", str(contract.ivdw or 11))
     lmaxmix = inc.get("LMAXMIX", str(contract.u_vectors(species_order)["LMAXMIX"]))
@@ -816,14 +1006,15 @@ def _synth_outcar(job: dict[str, Any], rfs: dict[str, bytes],
         f" VASP.6.6.0  (SIMULATED OUTCAR - branch={bid} attempt={job['attempt']})",
         l_lines,
         f" running on {int(job['ppn'])} total cores",
-        f"   ISMEAR =  {ismear} ;   SIGMA  =   0.05",
+        f"   ISMEAR =  {ismear} ;   SIGMA  =   {sigma}",
         f"   ENCUT  =  {float(str(encut).split()[0]):.1f} eV",
         f"   IVDW   =  {ivdw}",
         f"   LMAXMIX =  {lmaxmix}",
         " k-points           NKPTS =       13 k-points in BZ",
         f"   NSW    =   {nsw}",
-        f"   LDAUU =  {uu_str}",
     ]
+    if inc.get("LDAU", "").upper() == ".TRUE." or any(abs(u) > 1e-9 for u in uu):
+        lines.append(f"   LDAUU =  {uu_str}")
     n_blocks = max(1, min(nsw if nsw > 0 else 1, 6))
     scf_fail = kind == "scf_fail"
     ionic_fail = kind == "ionic_fail"

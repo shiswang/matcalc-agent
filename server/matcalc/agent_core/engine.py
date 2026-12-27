@@ -75,8 +75,8 @@ except ImportError:  # pragma: no cover
 
 
 ALLOWED_SPEC_TOP_KEYS = {
-    "project", "run_id", "node", "ppn", "mem_gb", "auto_submit",
-    "contract", "budgets", "group_modes", "branches",
+    "project", "run_id", "node", "ppn", "mem_gb", "auto_submit", "use_vasp6",
+    "contract", "budgets", "group_modes", "branches", "equations",
     "task_id", "task", "label", "pinned", "title",
 }
 
@@ -145,7 +145,7 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("spec.branches 须为非空列表")
 
     seen_ids: set[str] = set()
-    norm_branches: list[dict[str, Any]] = []
+    parsed_branches: list[dict[str, Any]] = []
     structures: dict[str, str] = {}
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -162,6 +162,26 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         if stage not in ("relax", "static"):
             raise ValueError(f"分支 {bid} stage 须为 relax 或 static，收到 {stage!r}")
         want_static = bool(rb.get("want_static", stage == "relax"))
+        is_ref = bool(rb.get("is_reference", False))
+        ref_mode = rb.get("reference_mode")
+        ref_kpts = rb.get("ref_kpoints_grid")
+        ref_ismear = rb.get("ref_ismear")
+        ref_sigma = rb.get("ref_sigma")
+        has_ref_override = any(x is not None for x in (ref_mode, ref_kpts, ref_ismear, ref_sigma))
+        if has_ref_override and not is_ref:
+            raise ValueError(f"分支 {bid} 非参考态（is_reference=False），禁止设置 reference_mode / ref_* 覆盖（保护体相物理可比性）")
+        if ref_mode is not None and ref_mode not in ("molecule",):
+            raise ValueError(f"分支 {bid} 未知 reference_mode={ref_mode!r}（当前仅支持 'molecule'）")
+        if ref_kpts is not None:
+            if not isinstance(ref_kpts, list) or len(ref_kpts) != 3 or any(int(x) <= 0 for x in ref_kpts):
+                raise ValueError(f"分支 {bid} ref_kpoints_grid 须为 3 个正整数")
+            ref_kpts = [int(x) for x in ref_kpts]
+        if ref_ismear is not None:
+            ref_ismear = int(ref_ismear)
+        if ref_sigma is not None:
+            ref_sigma = float(ref_sigma)
+            if not math.isfinite(ref_sigma) or ref_sigma <= 0:
+                raise ValueError(f"分支 {bid} ref_sigma 须为正有限数")
         try:
             canon, pos_sha, species_order, counts = _canonical_poscar_and_meta(
                 poscar_text=rb.get("poscar_text"), poscar_path=rb.get("poscar_path"),
@@ -169,23 +189,81 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         except Exception as e:  # noqa: BLE001
             errors.append({"code": "POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
             continue
-        findings = contract.validate(species_order=species_order, anions=_anions_of(species_order))
-        for f in findings:
-            if f.severity == "error":
-                errors.append({**f.to_dict(), "branch_id": bid})
-            elif f.severity == "warn":
-                warnings.append({**f.to_dict(), "branch_id": bid})
         structures[pos_sha] = canon
-        norm_branches.append({
+        parsed_branches.append({
             "id": bid, "group": str(rb.get("group") or "default"),
             "stage": stage, "want_static": want_static,
             "coeff": float(rb.get("coeff", 1.0)),
-            "is_reference": bool(rb.get("is_reference", False)),
+            "is_reference": is_ref,
+            "reference_mode": ref_mode,
+            "ref_kpoints_grid": ref_kpts,
+            "ref_ismear": ref_ismear,
+            "ref_sigma": ref_sigma,
             "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
             "species_order": species_order, "counts": counts,
             "existing_outcar": str(rb["existing_outcar"]) if rb.get("existing_outcar") else None,
             "use_cache": bool(rb.get("use_cache", True)),
         })
+
+    # 跨分支物种并集：允许单分支为 O2/N2/未掺杂母体，同时仍捕获整个 run 里完全不存在的孤儿 U 元素
+    all_species: set[str] = set()
+    for nb in parsed_branches:
+        all_species.update(nb["species_order"])
+
+    norm_branches: list[dict[str, Any]] = []
+    for nb in parsed_branches:
+        b_contract = contract.for_branch(nb)
+        u_scope = None if nb.get("reference_mode") == "molecule" else all_species
+        findings = b_contract.validate(
+            species_order=nb["species_order"],
+            anions=_anions_of(nb["species_order"]),
+            allowed_u_elements=u_scope,
+        )
+        for f in findings:
+            if f.severity == "error":
+                errors.append({**f.to_dict(), "branch_id": nb["id"]})
+            elif f.severity == "warn":
+                warnings.append({**f.to_dict(), "branch_id": nb["id"]})
+        norm_branches.append(nb)
+
+    if all_species:
+        # 兜底检查主契约自身是否含全 run 都不存在的孤儿 U/LDAUL 元素
+        existing_u_err = {(e.get("code"), (e.get("detail") or {}).get("element")) for e in errors}
+        for el in (contract.u_map or {}):
+            if el not in all_species and ("U_ELEMENT_NOT_IN_STRUCTURE", el) not in existing_u_err:
+                errors.append({
+                    "severity": "error", "code": "U_ELEMENT_NOT_IN_STRUCTURE",
+                    "message": f"u_map 中的元素 {el} 不在当前 run 任何分支结构物种 {sorted(all_species)} 中",
+                    "detail": {"element": el},
+                })
+        for el in (contract.ldau_l or {}):
+            if el not in all_species and ("LDAUL_ELEMENT_NOT_IN_STRUCTURE", el) not in existing_u_err:
+                errors.append({
+                    "severity": "error", "code": "LDAUL_ELEMENT_NOT_IN_STRUCTURE",
+                    "message": f"ldau_l 中的元素 {el} 不在当前 run 任何分支结构物种 {sorted(all_species)} 中",
+                    "detail": {"element": el},
+                })
+
+    # 可选顶层方程表 equations：允许多个形成能/对比方程共享同一母体与参考态分支
+    norm_equations: dict[str, dict[str, float]] = {}
+    raw_eqs = spec.get("equations")
+    if raw_eqs is not None:
+        if not isinstance(raw_eqs, dict) or not raw_eqs:
+            raise ValueError("spec.equations 须为非空对象 {方程名: {分支id: 系数}}")
+        for eq_name_raw, terms in raw_eqs.items():
+            eq_name = safe_component(str(eq_name_raw).strip(), "equation")
+            if not isinstance(terms, dict) or not terms:
+                raise ValueError(f"方程 {eq_name} 须为非空 {{branch_id: coeff}} 映射")
+            clean_terms: dict[str, float] = {}
+            for t_bid, t_coeff in terms.items():
+                tb = str(t_bid).strip()
+                if tb not in seen_ids:
+                    raise ValueError(f"方程 {eq_name} 引用了不存在的分支 '{tb}'（可用分支: {sorted(seen_ids)}）")
+                cf = float(t_coeff)
+                if not math.isfinite(cf) or cf == 0.0:
+                    raise ValueError(f"方程 {eq_name} 中分支 '{tb}' 的系数须为非零有限实数，收到 {t_coeff!r}")
+                clean_terms[tb] = cf
+            norm_equations[eq_name] = clean_terms
 
     node = str(spec.get("node") or "master")
     ppn = max(1, int(spec.get("ppn", 16)))
@@ -196,7 +274,9 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
     return {
         "project": project, "node": node, "ppn": ppn, "mem_gb": mem_gb,
         "auto_submit": bool(spec.get("auto_submit", False)),
+        "use_vasp6": (bool(spec["use_vasp6"]) if "use_vasp6" in spec and spec["use_vasp6"] is not None else None),
         "budgets": budgets, "group_modes": dict(spec.get("group_modes") or {}),
+        "equations": norm_equations,
         "contract": contract, "contract_hash": contract_hash,
         "norm_branches": norm_branches, "structures": structures,
         "errors": errors, "warnings": warnings,
@@ -232,12 +312,19 @@ class Engine:
         budgets, contract, contract_hash = v["budgets"], v["contract"], v["contract_hash"]
         norm_branches, structures, init_warnings = v["norm_branches"], v["structures"], v["warnings"]
 
-        # spec_hash 纳入完整 contract.to_dict()（即使只改求解器 NELM 也不能静默复用旧 run_id）
+        try:
+            node_cfg = self.backend.node_cfg(node)
+        except Exception:  # noqa: BLE001
+            node_cfg = {"scheduler": "slurm", "max_ppn": 64}
+        use_vasp6 = bool(v["use_vasp6"]) if v["use_vasp6"] is not None else bool(node_cfg.get("default_use_vasp6", False))
+
+        # spec_hash 纳入完整 contract.to_dict()（即使只改求解器 NELM 或 use_vasp6 也不能静默复用旧 run_id）
         canon_spec_for_hash = {
             "project": project, "node": node, "ppn": ppn, "mem_gb": mem_gb,
-            "auto_submit": v["auto_submit"],
+            "auto_submit": v["auto_submit"], "use_vasp6": use_vasp6,
             "budgets": budgets, "contract": contract.to_dict(),
-            "group_modes": v["group_modes"], "branches": norm_branches,
+            "group_modes": v["group_modes"], "equations": v["equations"],
+            "branches": norm_branches,
         }
         spec_hash = _sha256_bytes(json.dumps(canon_spec_for_hash, ensure_ascii=True, sort_keys=True).encode("utf-8"))
 
@@ -246,11 +333,6 @@ class Engine:
         default_task = groups_present[0] if (len(groups_present) == 1 and groups_present[0] != "default") else project
         task_id = v["task_id"] or default_task
         explicit_rid = spec.get("run_id")
-
-        try:
-            node_cfg = self.backend.node_cfg(node)
-        except Exception:  # noqa: BLE001
-            node_cfg = {"scheduler": "slurm", "max_ppn": 64}
         node_policy = {
             "scheduler": str(node_cfg.get("scheduler", "slurm")),
             "max_ppn": int(node_cfg.get("max_ppn", 64)),
@@ -291,8 +373,8 @@ class Engine:
             "schema_version": 1, "dir_layout_version": 2, "project": project, "run_id": run_id,
             "task_id": task_id, "run_label": v["label"], "pinned": v["pinned"],
             "node": node, "ppn": ppn, "mem_gb": mem_gb,
-            "auto_submit": v["auto_submit"],
-            "budgets": budgets, "group_modes": v["group_modes"],
+            "auto_submit": v["auto_submit"], "use_vasp6": use_vasp6,
+            "budgets": budgets, "group_modes": v["group_modes"], "equations": v["equations"],
             "contract": contract.to_dict(), "contract_hash": contract_hash,
             "spec_hash": spec_hash, "node_policy": node_policy,
             "status": "running", "branches": b_map, "branch_order": b_order,
@@ -644,8 +726,10 @@ class Engine:
             return None
         if b.get("stage") == "relax" and b.get("want_static"):
             return None
+        b_contract = contract.for_branch(b)
+        b_ch = b_contract.physics_fingerprint() if b_contract is not contract else ch
         simulated = bool(getattr(self.backend, "is_simulated", False))
-        ckey = cache_key(ch, b["stage"], bool(b.get("want_static")), b["poscar_sha256"], simulated=simulated)
+        ckey = cache_key(b_ch, b["stage"], bool(b.get("want_static")), b["poscar_sha256"], simulated=simulated)
         rec = CacheIndex(project).get(ckey)
         if not rec or rec.get("simulated", False) != simulated:
             return None
@@ -658,7 +742,7 @@ class Engine:
             return None
         if _sha256_bytes(raw) != rec.get("outcar_sha256"):
             return None
-        findings = audit_outcar(raw.decode("utf-8", "replace"), contract, b["species_order"], b["stage"],
+        findings = audit_outcar(raw.decode("utf-8", "replace"), b_contract, b["species_order"], b["stage"],
                                 expected_cores=None, vasp_out_text="")
         if classify_outcar_failure(findings) != "ok":
             return None
@@ -678,13 +762,17 @@ class Engine:
         ev = b.get("verified_evidence")
         if not ev or not ev.get("outcar_path"):
             return
+        b_ch = ev.get("branch_contract_hash")
+        if not b_ch:
+            c = ProtocolContract.from_dict(st["contract"]).for_branch(b)
+            b_ch = c.physics_fingerprint()
         simulated = bool(getattr(self.backend, "is_simulated", False))
-        ckey = cache_key(st["contract_hash"], b["stage"], bool(b.get("want_static")), b["poscar_sha256"],
+        ckey = cache_key(b_ch, b["stage"], bool(b.get("want_static")), b["poscar_sha256"],
                          simulated=simulated)
         CacheIndex(st["project"]).put(ckey, {
             "outcar_path": ev["outcar_path"],
             "outcar_sha256": ev.get("outcar_sha256"),
-            "contract_hash": st["contract_hash"],
+            "contract_hash": b_ch,
             "stage": b["stage"],
             "evidence": ev,
             "simulated": simulated,
@@ -693,12 +781,13 @@ class Engine:
     def _render_input_dir(self, target_dir: Path, pos_text: str, contract: ProtocolContract,
                           b: dict[str, Any], node_cfg: dict[str, Any], st: dict[str, Any],
                           job_name: str) -> tuple[list[str], str]:
+        b_contract = contract.for_branch(b)
         target_dir.mkdir(parents=True, exist_ok=False)
         (target_dir / "POSCAR").write_text(pos_text, encoding="utf-8", newline="\n")
-        incar_text = render_incar(contract, b["species_order"], b["stage"],
+        incar_text = render_incar(b_contract, b["species_order"], b["stage"],
                                   overrides=b.get("overrides") or {}, counts=b.get("counts"))
         (target_dir / "INCAR").write_text(incar_text, encoding="utf-8", newline="\n")
-        (target_dir / "KPOINTS").write_text(render_kpoints(contract, pos_text, b["stage"]), encoding="utf-8", newline="\n")
+        (target_dir / "KPOINTS").write_text(render_kpoints(b_contract, pos_text, b["stage"]), encoding="utf-8", newline="\n")
 
         scheduler = str(node_cfg.get("scheduler", "slurm")).lower()
         script_name = self.backend.script_name(node_cfg) if hasattr(self.backend, "script_name") else (
@@ -709,17 +798,24 @@ class Engine:
             node_cfg, job_name=job_name, ppn=ppn_eff,
             mem_gb=int(st["mem_gb"]) if scheduler == "slurm" else None,
             require_ld_library=node_needs_ld_library(node_cfg),
+            use_vasp6=bool(st.get("use_vasp6", False)),
         )
         (target_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
 
         pmode = self.backend.potcar_mode(st["node"])
         potcar_err: list[str] = []
         if pmode == "local_upload":
-            ok_p, msg_p = self.backend.ensure_local_potcar(target_dir, contract, b["species_order"])
+            try:
+                ok_p, msg_p = self.backend.ensure_local_potcar(
+                    target_dir, b_contract, b["species_order"],
+                    node_cfg=node_cfg, use_vasp6=bool(st.get("use_vasp6", False)),
+                )
+            except TypeError:
+                ok_p, msg_p = self.backend.ensure_local_potcar(target_dir, b_contract, b["species_order"])
             if not ok_p:
                 potcar_err.append(f"POTCAR_BUILD_FAIL: {msg_p}")
         audit = audit_input_set(
-            target_dir, contract, b["species_order"], b["stage"],
+            target_dir, b_contract, b["species_order"], b["stage"],
             require_local_potcar=(pmode == "local_upload"),
             scheduler=scheduler, script_name=script_name, node_cfg=node_cfg,
         )
@@ -831,11 +927,13 @@ class Engine:
             node_cfg, job_name=job_name, ppn=ppn_eff,
             mem_gb=int(st2["mem_gb"]) if scheduler == "slurm" else None,
             require_ld_library=node_needs_ld_library(node_cfg),
+            use_vasp6=bool(st2.get("use_vasp6", False)),
         )
         (in_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
 
+        b_contract = contract.for_branch(b2)
         audit = audit_input_set(
-            in_dir, contract, b2["species_order"], b2["stage"],
+            in_dir, b_contract, b2["species_order"], b2["stage"],
             require_local_potcar=(pmode == "local_upload"),
             scheduler=scheduler, script_name=script_name, node_cfg=node_cfg,
         )
@@ -863,11 +961,11 @@ class Engine:
             with led.edit() as s:
                 s["branches"][bid]["upload_done_for_attempt"] = N
 
-        variants = [contract.potcar_for(el) for el in b2["species_order"]]
+        variants = [b_contract.potcar_for(el) for el in b2["species_order"]]
         try:
             ok_s, res_s = self.backend.submit_job(
                 node_name, remote_dir, script_name, job_name, variants, pmode,
-                meta={"branch_id": bid, "stage": b2["stage"], "attempt": N, "ppn": ppn_eff, "contract": contract.to_dict()},
+                meta={"branch_id": bid, "stage": b2["stage"], "attempt": N, "ppn": ppn_eff, "contract": b_contract.to_dict()},
             )
         except Exception as e:  # noqa: BLE001
             ok_s, res_s = False, f"SUBMIT_TRANSPORT_UNCERTAIN: submit exception {e}"
@@ -904,8 +1002,9 @@ class Engine:
     def _audit_text_for_branch(self, text: str, vasp_out_text: str, b: dict[str, Any],
                                contract: ProtocolContract, node_cfg: dict[str, Any],
                                st: dict[str, Any], check_cores: bool = True) -> tuple[str, dict[str, Any], list[Finding]]:
+        b_contract = contract.for_branch(b)
         expected_cores = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64))) if check_cores else None
-        findings = audit_outcar(text, contract, b["species_order"], b["stage"],
+        findings = audit_outcar(text, b_contract, b["species_order"], b["stage"],
                                 expected_nkpts=b.get("expected_nkpts"), expected_cores=expected_cores,
                                 vasp_out_text=vasp_out_text)
         cls = classify_outcar_failure(findings)
@@ -922,6 +1021,7 @@ class Engine:
             "ismear": d.get("ismear"), "encut": d.get("encut"), "nkpts": d.get("nkpts"),
             "nsw": d.get("nsw"), "cores": d.get("cores"),
             "audit_class": cls, "contract_hash": st["contract_hash"],
+            "branch_contract_hash": b_contract.physics_fingerprint(),
             "simulated": bool(getattr(self.backend, "is_simulated", False)),
             "ts": time.time(),
         }
@@ -1028,6 +1128,10 @@ class Engine:
                 s["branches"][child_id] = {
                     "id": child_id, "group": b["group"], "stage": "static", "want_static": False,
                     "coeff": b["coeff"], "is_reference": b["is_reference"],
+                    "reference_mode": b.get("reference_mode"),
+                    "ref_kpoints_grid": b.get("ref_kpoints_grid"),
+                    "ref_ismear": b.get("ref_ismear"),
+                    "ref_sigma": b.get("ref_sigma"),
                     "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
                     "species_order": sp_order, "counts": counts,
                     "overrides": inherit_overrides, "attempt": 0, "status": "planned",
@@ -1130,106 +1234,172 @@ class Engine:
         st = led.load()
         branches = st["branches"]
         groups: dict[str, dict[str, Any]] = {}
+        equations_out: dict[str, dict[str, Any]] = {}
         rows: list[dict[str, Any]] = []
 
-        group_names = sorted({b.get("group", "default") for b in branches.values() if not b.get("parent_id")})
-        for gname in group_names:
-            mode = (st.get("group_modes") or {}).get(gname, "sum")
-            contribs: list[dict[str, Any]] = []
-            missing: list[str] = []
-            failed_slots: list[str] = []
-            for bid in st["branch_order"]:
-                b = branches[bid]
-                if b.get("group", "default") != gname or b.get("parent_id"):
-                    continue
-                target = b
-                if b.get("stage") == "relax" and b.get("want_static"):
-                    cid = b.get("static_child_id")
-                    if cid and cid in branches:
-                        target = branches[cid]
-                    else:
-                        if b.get("status") == "failed_terminal":
-                            failed_slots.append(bid)
-                        else:
-                            missing.append(bid)
-                        continue
-                if target.get("status") in ("verified", "reused") and target.get("verified_evidence"):
-                    ev = target["verified_evidence"]
-                    e_val = ev.get("energy_ev")
-                    row = {
-                        "branch_id": target["id"], "slot_branch_id": bid, "group": gname,
-                        "coeff": float(target.get("coeff", b.get("coeff", 1.0))),
-                        "is_reference": bool(target.get("is_reference", b.get("is_reference"))),
-                        "energy_eV": e_val, "energy_source": ev.get("energy_source"),
-                        "toten_eV": ev.get("toten_ev"), "sigma0_eV": ev.get("sigma0_ev"),
-                        "status": target["status"], "audit_class": target.get("audit_class"),
-                        "tot_mag_uB": ev.get("tot_mag"), "outcar_path": ev.get("outcar_path"),
-                        "outcar_sha256": ev.get("outcar_sha256"),
-                    }
-                    pid = target.get("parent_id")
-                    if pid and pid in branches:
-                        pev = branches[pid].get("verified_evidence") or {}
-                        pmag, cmag = pev.get("tot_mag"), ev.get("tot_mag")
-                        pe = pev.get("energy_ev")
-                        row["relax_static_mag_shift_uB"] = (round(abs(cmag - pmag), 4)
-                                                           if pmag is not None and cmag is not None else None)
-                        row["relax_static_dE_eV"] = (round(abs(e_val - pe), 6)
-                                                     if pe is not None and e_val is not None else None)
-                    if e_val is None:
-                        missing.append(f"{target['id']}(energy_unparsed)")
-                    else:
-                        contribs.append(row)
-                        rows.append(row)
-                elif target.get("status") in ("failed_terminal",) or b.get("status") == "failed_terminal":
-                    failed_slots.append(target["id"])
+        def _resolve_slot(bid: str, gname: str, coeff_override: Optional[float] = None):
+            """解析单个分支槽位的最终能量证据：want_static 弛豫分支强制只取静态子分支。"""
+            b = branches[bid]
+            target = b
+            if b.get("stage") == "relax" and b.get("want_static"):
+                cid = b.get("static_child_id")
+                if cid and cid in branches:
+                    target = branches[cid]
                 else:
-                    missing.append(f"{target['id']}(status={target.get('status')})")
+                    return None, (bid if b.get("status") == "failed_terminal" else None), (None if b.get("status") == "failed_terminal" else bid)
+            if target.get("status") in ("verified", "reused") and target.get("verified_evidence"):
+                ev = target["verified_evidence"]
+                e_val = ev.get("energy_ev")
+                eff_coeff = float(coeff_override) if coeff_override is not None else float(target.get("coeff", b.get("coeff", 1.0)))
+                row = {
+                    "branch_id": target["id"], "slot_branch_id": bid, "group": gname,
+                    "coeff": eff_coeff,
+                    "is_reference": bool(target.get("is_reference", b.get("is_reference"))),
+                    "energy_eV": e_val, "energy_source": ev.get("energy_source"),
+                    "toten_eV": ev.get("toten_ev"), "sigma0_eV": ev.get("sigma0_ev"),
+                    "status": target["status"], "audit_class": target.get("audit_class"),
+                    "tot_mag_uB": ev.get("tot_mag"), "outcar_path": ev.get("outcar_path"),
+                    "outcar_sha256": ev.get("outcar_sha256"),
+                }
+                pid = target.get("parent_id")
+                if pid and pid in branches:
+                    pev = branches[pid].get("verified_evidence") or {}
+                    pmag, cmag = pev.get("tot_mag"), ev.get("tot_mag")
+                    pe = pev.get("energy_ev")
+                    row["relax_static_mag_shift_uB"] = (round(abs(cmag - pmag), 4)
+                                                       if pmag is not None and cmag is not None else None)
+                    row["relax_static_dE_eV"] = (round(abs(e_val - pe), 6)
+                                                 if pe is not None and e_val is not None else None)
+                if e_val is None:
+                    return None, None, f"{target['id']}(energy_unparsed)"
+                return row, None, None
+            if target.get("status") == "failed_terminal" or b.get("status") == "failed_terminal":
+                return None, target["id"], None
+            return None, None, f"{target['id']}(status={target.get('status')})"
 
-            complete = (not missing and not failed_slots and bool(contribs))
-            vals = [float(r["energy_eV"]) for r in contribs if r["energy_eV"] is not None]
-            coeff_sum = sum(float(r["coeff"]) for r in contribs if r["energy_eV"] is not None)
-            val = None
-            if vals:
-                val = (sum(vals) / len(vals)) if mode == "mean" else sum(
-                    float(r["coeff"]) * float(r["energy_eV"]) for r in contribs if r["energy_eV"] is not None
-                )
-                val = round(val, 8)
-
-            peer_buckets: dict[float, list[float]] = {}
-            for r in contribs:
-                if r.get("is_reference") or r["energy_eV"] is None:
-                    continue
-                peer_buckets.setdefault(round(float(r["coeff"]), 6), []).append(float(r["energy_eV"]))
-            gaps: list[float] = []
-            for pv in peer_buckets.values():
-                for i in range(len(pv)):
-                    for j in range(i + 1, len(pv)):
-                        gaps.append(abs(pv[i] - pv[j]))
-            min_gap = round(min(gaps), 8) if gaps else None
-
-            reasons: list[str] = []
+        def _common_reasons(complete: bool, contribs: list[dict[str, Any]]) -> list[str]:
+            rs: list[str] = []
             if not complete:
-                reasons.append("槽位未全部完成核验，当前值仅部分汇总，不可作最终结论")
-            if min_gap is not None and min_gap < 0.1:
-                reasons.append(f"同组同系数最小能量差 {min_gap:.4f} eV < 0.1 eV，排序在电子/磁态误差内不可靠（024 规则）")
+                rs.append("槽位未全部完成核验，当前值仅部分汇总，不可作最终结论")
             if any(r.get("energy_source") != "sigma0" for r in contribs):
-                reasons.append("存在 energy(sigma->0) 缺失回退 TOTEN 的行")
+                rs.append("存在 energy(sigma->0) 缺失回退 TOTEN 的行")
             if any((r.get("relax_static_mag_shift_uB") or 0.0) > 1.0 for r in contribs):
-                reasons.append("部分位点弛豫末态与统一静态总磁矩差 >1 μB，建议核对磁构型")
+                rs.append("部分位点弛豫末态与统一静态总磁矩差 >1 μB，建议核对磁构型")
             for r in contribs:
                 if branches.get(r["branch_id"], {}).get("stage") == "relax" and branches.get(r["branch_id"], {}).get("want_static") is False:
-                    reasons.append(f"{r['branch_id']} 未派生统一静态（want_static=False），能量口径需人工注意")
+                    rs.append(f"{r['branch_id']} 未派生统一静态（want_static=False），能量口径需人工注意")
                     break
+            return rs
 
-            ranking_conf = "high" if (complete and not reasons) else "low"
-            groups[gname] = {
-                "group": gname, "mode": mode, "complete": complete, "partial": not complete,
-                "value_eV": val, "energy_contribution_count": len(contribs),
-                "missing_slots": missing, "failed_slots": failed_slots,
-                "min_peer_gap_eV": min_gap, "ranking_confidence": ranking_conf,
-                "reasons": reasons, "rows": contribs,
-                "coeff_sum_check": round(coeff_sum, 6),
-            }
+        raw_eqs = st.get("equations") or {}
+        if raw_eqs:
+            # 方程模式：多个形成能/对比方程共享同一母体与参考态分支，按参考化学计量族内比较 peer gap
+            stoich_buckets: dict[tuple, list[tuple[str, float]]] = {}
+            stoich_by_eq: dict[str, tuple] = {}
+            for eq_name, terms in raw_eqs.items():
+                contribs: list[dict[str, Any]] = []
+                missing: list[str] = []
+                failed_slots: list[str] = []
+                for bid, cf in terms.items():
+                    if bid not in branches:
+                        missing.append(bid)
+                        continue
+                    row, fail_id, miss_id = _resolve_slot(bid, eq_name, coeff_override=float(cf))
+                    if row is not None:
+                        contribs.append(row)
+                        rows.append(row)
+                    elif fail_id is not None:
+                        failed_slots.append(fail_id)
+                    elif miss_id is not None:
+                        missing.append(miss_id)
+                complete = (not missing and not failed_slots and bool(contribs))
+                val = round(sum(float(r["coeff"]) * float(r["energy_eV"]) for r in contribs), 8) if contribs else None
+                coeff_sum = sum(float(r["coeff"]) for r in contribs)
+                sig = tuple(sorted(
+                    (bid, round(float(cf), 6)) for bid, cf in terms.items()
+                    if float(cf) < 0 or (bid in branches and branches[bid].get("is_reference"))
+                ))
+                stoich_by_eq[eq_name] = sig
+                if complete and val is not None and sig:
+                    stoich_buckets.setdefault(sig, []).append((eq_name, val))
+                equations_out[eq_name] = {
+                    "group": eq_name, "kind": "equation", "mode": "equation", "terms": dict(terms),
+                    "complete": complete, "partial": not complete,
+                    "value_eV": val, "energy_contribution_count": len(contribs),
+                    "missing_slots": missing, "failed_slots": failed_slots,
+                    "min_peer_gap_eV": None, "ranking_confidence": "low",
+                    "reasons": _common_reasons(complete, contribs), "rows": contribs,
+                    "coeff_sum_check": round(coeff_sum, 6),
+                }
+            for eq_name, entry in equations_out.items():
+                sig = stoich_by_eq.get(eq_name)
+                peers = [v for other, v in stoich_buckets.get(sig, []) if other != eq_name] if sig else []
+                min_gap = None
+                if peers and entry["value_eV"] is not None:
+                    min_gap = round(min(abs(float(entry["value_eV"]) - pv) for pv in peers), 8)
+                entry["min_peer_gap_eV"] = min_gap
+                if min_gap is not None and min_gap < 0.1:
+                    entry["reasons"].append(
+                        f"同化学计量族方程最小能量差 {min_gap:.4f} eV < 0.1 eV，排序在电子/磁态误差内不可靠（024 规则）"
+                    )
+                entry["ranking_confidence"] = "high" if (entry["complete"] and not entry["reasons"]) else "low"
+            groups = dict(equations_out)
+        else:
+            group_names = sorted({b.get("group", "default") for b in branches.values() if not b.get("parent_id")})
+            for gname in group_names:
+                mode = (st.get("group_modes") or {}).get(gname, "sum")
+                contribs = []
+                missing = []
+                failed_slots = []
+                for bid in st["branch_order"]:
+                    b = branches[bid]
+                    if b.get("group", "default") != gname or b.get("parent_id"):
+                        continue
+                    row, fail_id, miss_id = _resolve_slot(bid, gname)
+                    if row is not None:
+                        contribs.append(row)
+                        rows.append(row)
+                    elif fail_id is not None:
+                        failed_slots.append(fail_id)
+                    elif miss_id is not None:
+                        missing.append(miss_id)
+
+                complete = (not missing and not failed_slots and bool(contribs))
+                vals = [float(r["energy_eV"]) for r in contribs if r["energy_eV"] is not None]
+                coeff_sum = sum(float(r["coeff"]) for r in contribs if r["energy_eV"] is not None)
+                val = None
+                if vals:
+                    val = (sum(vals) / len(vals)) if mode == "mean" else sum(
+                        float(r["coeff"]) * float(r["energy_eV"]) for r in contribs if r["energy_eV"] is not None
+                    )
+                    val = round(val, 8)
+
+                peer_buckets: dict[float, list[float]] = {}
+                for r in contribs:
+                    if r.get("is_reference") or r["energy_eV"] is None:
+                        continue
+                    peer_buckets.setdefault(round(float(r["coeff"]), 6), []).append(float(r["energy_eV"]))
+                gaps: list[float] = []
+                for pv in peer_buckets.values():
+                    for i in range(len(pv)):
+                        for j in range(i + 1, len(pv)):
+                            gaps.append(abs(pv[i] - pv[j]))
+                min_gap = round(min(gaps), 8) if gaps else None
+
+                reasons = _common_reasons(complete, contribs)
+                if min_gap is not None and min_gap < 0.1:
+                    reasons.insert(1 if not complete else 0,
+                                   f"同组同系数最小能量差 {min_gap:.4f} eV < 0.1 eV，排序在电子/磁态误差内不可靠（024 规则）")
+
+                ranking_conf = "high" if (complete and not reasons) else "low"
+                groups[gname] = {
+                    "group": gname, "mode": mode, "complete": complete, "partial": not complete,
+                    "value_eV": val, "energy_contribution_count": len(contribs),
+                    "missing_slots": missing, "failed_slots": failed_slots,
+                    "min_peer_gap_eV": min_gap, "ranking_confidence": ranking_conf,
+                    "reasons": reasons, "rows": contribs,
+                    "coeff_sum_check": round(coeff_sum, 6),
+                }
 
         failed_branches = [bid for bid, b in branches.items() if b.get("status") == "failed_terminal"]
         open_gates = [
@@ -1246,7 +1416,7 @@ class Engine:
             "contract_hash": st.get("contract_hash"),
             "verified_or_reused_count": sum(1 for b in branches.values() if b.get("status") in ("verified", "reused")),
             "failed_branches": failed_branches, "open_gates_count": len(open_gates),
-            "open_gates": open_gates, "groups": groups, "rows": rows,
+            "open_gates": open_gates, "groups": groups, "equations": equations_out, "rows": rows,
             "generated_at": time.time(),
         }
         if write:

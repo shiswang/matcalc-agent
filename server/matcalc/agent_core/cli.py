@@ -52,6 +52,10 @@ def _demo(out_dir: Optional[str] = None) -> dict[str, Any]:
         st = Structure(Lattice.cubic(a), ["Na", "Mn", "O"], [[0, 0, 0], [0.5, 0.5, 0.5], [0.5, 0.5, 0]])
         return _to_vasp5_poscar(st)
 
+    def make_o2_poscar() -> str:
+        st = Structure(Lattice.cubic(15.0), ["O", "O"], [[0.5, 0.5, 0.46], [0.5, 0.5, 0.54]])
+        return _to_vasp5_poscar(st)
+
     target_root = Path(out_dir) if out_dir else Path(tempfile.mkdtemp(prefix="matcalc_agent_core_demo_"))
     target_root.mkdir(parents=True, exist_ok=True)
     old_env = os.environ.get("MATCALC_OUTPUTS_DIR")
@@ -83,7 +87,7 @@ def _demo(out_dir: Optional[str] = None) -> dict[str, Any]:
                 {"id": "site_vac", "group": "O_vac", "stage": "relax", "want_static": True,
                  "coeff": 1.0, "poscar_text": make_poscar(5.05)},
                 {"id": "O2_ref", "group": "O_vac", "stage": "static", "want_static": False,
-                 "coeff": 0.5, "is_reference": True, "poscar_text": make_poscar(6.0)},
+                 "coeff": 0.5, "is_reference": True, "reference_mode": "molecule", "poscar_text": make_o2_poscar()},
             ],
         }
         eng.init_run(spec)
@@ -160,6 +164,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     dm = sub.add_parser("demo", help="运行完全离线的端到端仿真闭环演示")
     dm.add_argument("--out-dir", default=None)
+
+    dc = sub.add_parser("doctor", help="只读集群体检：检查 SSH/base64 通道、时钟偏差、VASP、赝势库与调度器")
+    dc.add_argument("--node", required=True, help="clusters.json 中的节点别名，如 bkzhang / master")
+    dc.add_argument("--use-vasp6", action="store_true", help="按节点 vasp6_exe/vasp6_setup 路径体检")
 
     ts = sub.add_parser("tasks", help="只读列出项目下全部任务家概况")
     ts.add_argument("--project", required=True)
@@ -259,6 +267,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.cmd == "demo":
             _emit(_demo(args.out_dir))
             return 0
+
+        if args.cmd == "doctor":
+            res = SshBackend().doctor(args.node, use_vasp6=bool(args.use_vasp6))
+            _emit(res)
+            return 0 if res.get("ok") else 2
 
         if args.cmd == "tasks":
             _emit(list_tasks(args.project))

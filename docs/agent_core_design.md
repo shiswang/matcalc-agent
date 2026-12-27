@@ -312,3 +312,14 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
 ```
 
 **不可清理保护线（计划与执行时双重校验）**：`current_run`、`latest_verified_run`、`pinned`、`keep_last` 内批次、创建未满 `min_age_hours` 的批次、账本含任何未终结分支（`planned/inputs_ready/submitting/submitted/running/ready_collect/waiting_human/audited`）的批次，一律留在 `kept` 并给出具体原因；远端只要 `poll_jobs` 查到仍有活跃作业，**本地账本也一并保留**以免失联孤儿作业。
+
+---
+
+## 10. 真实科研与集群就绪增强（Part A，2026-12-27）
+
+面向 024 类真实多缺陷体系与 Windows OpenSSH → HPC 实机链路，补齐四项关键缺口：
+
+1. **分子参考态与跨分支物种并集校验**：`validate_spec_dict` 对整个 run 的所有分支物种并集检查 `u_map`/`ldau_l`（仍捕获全 run 孤儿 U 拼写错，但允许 `O2`/`N2`/纯金属或未掺杂母体分支共存）；`is_reference: true` 分支支持 `reference_mode: "molecule"`（或显式 `ref_kpoints_grid`/`ref_ismear`/`ref_sigma`），通过 `ProtocolContract.for_branch()` 派生分支生效契约（默认 Γ 单点 `1×1×1`、`ISMEAR=0`、`SIGMA=0.01`、关闭 `+U`，同时仍锁定 `ENCUT`/`IVDW`/`POTCAR`/`scheme`/`ISPIN`），输入生成、OUTCAR 审计与内容缓存均按分支物理指纹隔离；非参考态体相分支严格禁止私自覆盖。
+2. **多组共享母体与参考态（`equations`）**：顶层可选 `equations: {"Ef_siteA": {"site_A": 1.0, "parent": -1.0, "O2": 0.5}, ...}`，母体与参考态只计算一次、自动引用其 `want_static` 静态子分支，并按相同参考化学计量族内计算 `min_peer_gap_eV` 与 `<0.1 eV` 置信度降级。
+3. **Windows OpenSSH base64 稳健通道 + `use_vasp6` 透传**：`SshBackend._run_remote` 对常规 bash 脚本自动 LF 归一化并以 `printf '%s' '<b64>' | base64 -d | bash -s` 经命令参数直传，保留 `ssh -n` 根除 Windows 管道 0 字节问题；顶层 `use_vasp6`（及节点 `default_use_vasp6`）透传至 `render_job_script` 与 `spec_hash`。
+4. **只读集群体检 `doctor`**：`SshBackend.doctor(node, use_vasp6=...)` / `scripts/agent_core.py doctor --node <node>` 单次只读 SSH 核查通道、远端时钟偏差、隔离名单、`VASP`/`mpirun` 可执行性、赝势库、Slurm `squeue`/`sacct`/`sinfo` 或 Torque `qstat`/可用内存，不建目录不交作业。
