@@ -225,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--python", dest="python_exe", default=None)
 
     rc = sub.add_parser("recipe", help="科研配方编译器：高阶意图一键编译为过审 VASP spec.json（可选 MLIP 粗筛）")
-    rc.add_argument("--kind", required=True, choices=["defect_formation", "adsorption_sites", "dos_band", "aimd_arrhenius", "convergence_test"])
+    rc.add_argument("--kind", required=True, choices=["defect_formation", "adsorption_sites", "dos_band", "aimd_arrhenius", "convergence_test", "neb_barrier"])
     rc.add_argument("--project", required=True)
     rc.add_argument("--poscar", required=True, help="母体或 slab 的 POSCAR 文件路径")
     rc.add_argument("--out", required=True, help="输出 spec.json（或 convergence_test 规格包）路径")
@@ -251,6 +251,9 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--ensemble", default="nvt", choices=["nvt", "npt"])
     rc.add_argument("--encuts", default=None, help="convergence_test: ENCUT 列表如 400,450,500,520,550")
     rc.add_argument("--kgrids", default=None, help="convergence_test: k 网格列表如 2x2x2,3x3x3,4x4x4")
+    rc.add_argument("--final-poscar", default=None, help="neb_barrier: 终点 POSCAR 路径")
+    rc.add_argument("--neb-images", type=int, default=5, help="neb_barrier: 中间像数")
+    rc.add_argument("--neb-method", default="linear", choices=["linear", "idpp"])
     rc.add_argument("--mlip-engine", default=None, choices=["mattersim", "mace", "emt"], help="编译期可选 MLIP 预优化与 Top-K 粗筛")
     rc.add_argument("--mlip-top-k", type=int, default=None)
     rc.add_argument("--mlip-fmax", type=float, default=0.03)
@@ -508,6 +511,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 encs = [int(x) for x in args.encuts.split(",")] if args.encuts else None
                 kgs = [[int(n) for n in g.lower().split("x")] for g in args.kgrids.split(",")] if args.kgrids else None
                 kw.update({"poscar_path": args.poscar, "encuts": encs, "kgrids": kgs})
+            elif args.kind == "neb_barrier":
+                if not args.final_poscar:
+                    _emit({"ok": False, "error": "neb_barrier 配方需要 --final-poscar"})
+                    return 2
+                kw.update({
+                    "poscar_path": args.poscar, "final_poscar_path": args.final_poscar,
+                    "images": args.neb_images, "method": args.neb_method, "run_id": args.run,
+                })
             compiled = compile_recipe(args.kind, **kw)
             out_p = Path(args.out)
             out_p.parent.mkdir(parents=True, exist_ok=True)

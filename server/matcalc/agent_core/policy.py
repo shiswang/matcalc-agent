@@ -326,6 +326,8 @@ def decide_next(br: dict[str, Any], contract: ProtocolContract, budgets: dict[st
                 return act("FAN_OUT_STATIC")
             if br.get("want_dos") and not br.get("dos_child_spawned") and br.get("stage") in ("relax", "static"):
                 return act("FAN_OUT_DOS")
+            if br.get("want_bader") and not br.get("bader_child_spawned") and br.get("stage") in ("relax", "static"):
+                return act("FAN_OUT_BADER")
             return act("MARK_VERIFIED")
 
         if cls == "scf_failed":
@@ -340,7 +342,10 @@ def decide_next(br: dict[str, Any], contract: ProtocolContract, budgets: dict[st
         if cls == "ionic_not_converged":
             max_r = int(budgets.get("max_ionic_resumes", 2)) + int(br.get("extra_ionic_budget", 0))
             used = int(br.get("ionic_resumes", 0))
-            if used < max_r and br.get("last_contcar_path"):
+            if br.get("stage") == "neb":
+                if used < max_r and br.get("last_neb_contcars"):
+                    return act("RESUME_NEB", next_resume_index=used + 1)
+            elif used < max_r and br.get("last_contcar_path"):
                 return act("RESUME_IONIC", next_resume_index=used + 1)
             return act("ASK_HUMAN", gate=build_gate("retry_exhausted", bid, contract_hash, meta={
                 "resume_status": "audited", "axis": "ionic", "used": used,

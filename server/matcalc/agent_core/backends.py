@@ -200,7 +200,9 @@ class SshBackend:
                       remote_attempt_dir: str, script_name: str) -> tuple[bool, str]:
         cfg = self.node_cfg(node_name)
         d = Path(input_dir)
-        r = self._run_remote(cfg, f"mkdir -p {_sh_path(remote_attempt_dir)}")
+        img_dirs = sorted(p for p in d.iterdir() if p.is_dir() and re.fullmatch(r"\d{2}", p.name))
+        mkdir_targets = [_sh_path(remote_attempt_dir)] + [_sh_path(f"{remote_attempt_dir}/{p.name}") for p in img_dirs]
+        r = self._run_remote(cfg, "mkdir -p " + " ".join(mkdir_targets))
         if r["exit"] != 0:
             return False, f"远端建目录失败: {r['stderr'][:200] or r['stdout'][:200]}"
         files = ["INCAR", "KPOINTS", "POSCAR", script_name]
@@ -213,6 +215,12 @@ class SshBackend:
             rc, msg = self._scp_upload(cfg, local_p, remote_attempt_dir)
             if rc != 0:
                 return False, f"上传 {fn} 失败 (rc={rc}): {msg}"
+        for sub in img_dirs:
+            sub_pos = sub / "POSCAR"
+            if sub_pos.is_file():
+                rc, msg = self._scp_upload(cfg, sub_pos, f"{remote_attempt_dir}/{sub.name}")
+                if rc != 0:
+                    return False, f"上传 {sub.name}/POSCAR 失败 (rc={rc}): {msg}"
         return True, "ok"
 
     def submit_job(self, node_name: str, remote_attempt_dir: str, script_name: str,
@@ -445,18 +453,48 @@ class SshBackend:
             optional += ["vasprun.xml", "DOSCAR"]
         elif stage == "aimd":
             optional += ["XDATCAR"]
+        elif stage == "bader":
+            optional += ["ACF.dat", "BCF.dat", "AVF.dat", "bader.out", "chgsum.out", "POTCAR"]
         try:
-            for fn in required + optional:
-                rc, msg = self._scp_download(cfg, f"{remote_dir}/{fn}", staging / fn)
-                if rc != 0:
-                    (staging / fn).unlink(missing_ok=True)
-            outcar = staging / "OUTCAR"
-            if not outcar.is_file() or outcar.stat().st_size == 0:
-                shutil.rmtree(staging, ignore_errors=True)
-                return False, "下载的 OUTCAR 不存在或为 0 字节（可能作业未完成或路径不对）"
+            if stage == "neb":
+                # VASP NEB 的 OUTCAR 位于 01..0N 子目录内，顶层只取控制文件与 vasp.out
+                for fn in ("vasp.out", "INCAR", "POSCAR", "KPOINTS", "POTCAR"):
+                    rc, _ = self._scp_download(cfg, f"{remote_dir}/{fn}", staging / fn)
+                    if rc != 0:
+                        (staging / fn).unlink(missing_ok=True)
+                n_img = 0
+                inc_local = staging / "INCAR"
+                if inc_local.is_file():
+                    m_im = re.search(r"\bIMAGES\s*=\s*(\d+)", inc_local.read_text(encoding="utf-8", errors="replace"))
+                    if m_im:
+                        n_img = int(m_im.group(1))
+                n_img = max(1, n_img or 5)
+                got_any = False
+                for idx in range(1, n_img + 1):
+                    tag = f"{idx:02d}"
+                    sdir = staging / tag
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    for fn in ("OUTCAR", "CONTCAR", "OSZICAR"):
+                        rc, _ = self._scp_download(cfg, f"{remote_dir}/{tag}/{fn}", sdir / fn)
+                        if rc != 0:
+                            (sdir / fn).unlink(missing_ok=True)
+                    if (sdir / "OUTCAR").is_file() and (sdir / "OUTCAR").stat().st_size > 0:
+                        got_any = True
+                if not got_any:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    return False, "未下载到任何 NEB image 的非空 OUTCAR（01..0N）"
+            else:
+                for fn in required + optional:
+                    rc, msg = self._scp_download(cfg, f"{remote_dir}/{fn}", staging / fn)
+                    if rc != 0:
+                        (staging / fn).unlink(missing_ok=True)
+                outcar = staging / "OUTCAR"
+                if not outcar.is_file() or outcar.stat().st_size == 0:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    return False, "下载的 OUTCAR 不存在或为 0 字节（可能作业未完成或路径不对）"
             import json as _json
             (staging / "download_complete.json").write_text(_json.dumps({
-                "files": sorted(p.name for p in staging.iterdir() if p.is_file()),
+                "files": sorted(str(p.relative_to(staging)) for p in staging.rglob("*") if p.is_file()),
                 "ts": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
             os.rename(staging, target)
@@ -798,9 +836,9 @@ class SimulatedBackend:
                       remote_attempt_dir: str, script_name: str) -> tuple[bool, str]:
         d = Path(input_dir)
         snap: dict[str, bytes] = {}
-        for p in d.iterdir():
+        for p in d.rglob("*"):
             if p.is_file():
-                snap[p.name] = p.read_bytes()
+                snap[p.relative_to(d).as_posix()] = p.read_bytes()
         self.remote_fs.setdefault(remote_attempt_dir, {}).update(snap)
         return True, "ok"
 
@@ -931,6 +969,65 @@ class SimulatedBackend:
                     dmeta["efermi_eV"] = float(outcome["efermi_eV"])
                 if dmeta:
                     (staging / "dos_meta.json").write_text(_json.dumps(dmeta), encoding="utf-8")
+            if job["stage"] == "bader" or stage == "bader":
+                pos_txt = (rfs.get("POSCAR") or b"").decode("utf-8", "replace")
+                plines = [ln.strip() for ln in pos_txt.splitlines() if ln.strip()]
+                sp_ord = plines[5].split() if len(plines) >= 7 else ["Na", "Cl"]
+                cnts = [int(x) for x in plines[6].split()] if len(plines) >= 7 else [1, 1]
+                z_defaults = {"Na": 7.0, "Li": 3.0, "Cl": 7.0, "O": 6.0, "F": 7.0, "Mn": 13.0, "Fe": 14.0, "Cu": 11.0, "H": 1.0}
+                pot_lines = []
+                for el in sp_ord:
+                    zv = z_defaults.get(el, 6.0)
+                    pot_lines += [f"  TITEL  = PAW_PBE {el} SIMULATED", f"  POMASS = 20.0; ZVAL = {zv:.3f}"]
+                (staging / "POTCAR").write_text("\n".join(pot_lines) + "\n", encoding="utf-8")
+                # 构造电荷守恒的合成 ACF.dat（阳离子失 0.8e、阴离子平摊得电子）
+                an_set = {"O", "F", "Cl", "S", "N"}
+                expanded = [el for el, c in zip(sp_ord, cnts) for _ in range(c)]
+                n_an = sum(1 for el in expanded if el in an_set)
+                n_cat = len(expanded) - n_an
+                dq_cat = 0.8 if (n_cat > 0 and n_an > 0) else 0.0
+                dq_an = -(dq_cat * n_cat / n_an) if n_an > 0 else 0.0
+                acf_lines = [
+                    "    #         X           Y           Z        CHARGE     MIN DIST   ATOMIC VOL",
+                    " --------------------------------------------------------------------------------",
+                ]
+                tot_q = 0.0
+                for idx, el in enumerate(expanded, start=1):
+                    zv = z_defaults.get(el, 6.0)
+                    q = zv - (dq_an if el in an_set else dq_cat)
+                    tot_q += q
+                    acf_lines.append(f"  {idx:4d}    {idx*0.5:8.4f}    0.0000    0.0000    {q:10.4f}     1.2000    12.5000")
+                acf_lines += [
+                    " --------------------------------------------------------------------------------",
+                    "  VACUUM CHARGE:               0.0000",
+                    "  VACUUM VOLUME:               0.0000",
+                    f"  NUMBER OF ELECTRONS:        {tot_q:.4f}",
+                ]
+                (staging / "ACF.dat").write_text("\n".join(acf_lines) + "\n", encoding="utf-8")
+            if job["stage"] == "neb" or stage == "neb":
+                outcome = job.get("outcome") or {}
+                inc_txt = (rfs.get("INCAR") or b"").decode("utf-8", "replace")
+                inc_kv = parse_incar(inc_txt)
+                n_img = max(1, int(float(inc_kv.get("IMAGES", "3").split()[0])))
+                barrier = float(outcome.get("neb_barrier_eV", 0.55))
+                e_base = float(self.energy_table.get(job["branch_id"], -50.0))
+                per_img_ppn = max(1, int(job["ppn"]) // n_img)
+                for idx in range(1, n_img + 1):
+                    tag = f"{idx:02d}"
+                    sdir = staging / tag
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    frac = idx / (n_img + 1)
+                    e_img = e_base + barrier * (4.0 * frac * (1.0 - frac))
+                    sub_pos = rfs.get(f"{tag}/POSCAR") or rfs.get("POSCAR") or b""
+                    sub_rfs = {**rfs, "POSCAR": sub_pos}
+                    sub_job = {**job, "ppn": per_img_ppn}
+                    sub_et = {**self.energy_table, job["branch_id"]: e_img}
+                    img_outcar = _synth_outcar(sub_job, sub_rfs, sub_et, self.behaviors)
+                    if outcome.get("kind") == "ionic_fail":
+                        img_outcar = img_outcar.replace("0.0001 0.0001 0.0001", "0.2500 0.0000 0.0000")
+                    (sdir / "OUTCAR").write_text(img_outcar, encoding="utf-8", newline="\n")
+                    (sdir / "CONTCAR").write_text(_perturbed_contcar(sub_pos.decode("utf-8", "replace"), f"{job['branch_id']}_{tag}"), encoding="utf-8")
+                    (sdir / "OSZICAR").write_text(f"   1 F= {e_img:.6f} E0= {e_img:.6f}\n", encoding="utf-8")
             (staging / "download_complete.json").write_text('{"simulated": true}', encoding="utf-8")
             os.rename(staging, target)
             return True, str(target)

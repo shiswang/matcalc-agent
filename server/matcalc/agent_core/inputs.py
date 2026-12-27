@@ -45,8 +45,8 @@ def render_incar(contract: ProtocolContract, species_order: list[str], stage: st
                  counts: Optional[list[int]] = None,
                  stage_params: Optional[dict[str, Any]] = None) -> str:
     """由契约生成单文件 INCAR 文本；overrides 仅限白名单求解器参数且值合法。"""
-    if stage not in ("relax", "static", "dos", "aimd"):
-        raise ValueError(f"stage 须为 relax / static / dos / aimd，收到 {stage!r}")
+    if stage not in ("relax", "static", "dos", "aimd", "bader", "neb"):
+        raise ValueError(f"stage 须为 relax / static / dos / aimd / bader / neb，收到 {stage!r}")
     sp = dict(stage_params or {})
 
     d: dict[str, Any] = {
@@ -91,6 +91,27 @@ def render_incar(contract: ProtocolContract, species_order: list[str], stage: st
             })
         else:
             d.update({"ISIF": 2, "MDALGO": 2, "SMASS": 0})
+    elif stage == "bader":
+        d.update({
+            "NSW": 0, "IBRION": -1, "ISIF": 2, "ISTART": 0, "ICHARG": 2,
+            "LCHARG": ".TRUE.", "LAECHG": ".TRUE.", "LWAVE": ".FALSE.",
+        })
+    elif stage == "neb":
+        n_img = max(1, int(sp.get("neb_images") or 5))
+        d.update({
+            "IBRION": 3,
+            "NSW": max(1, int(sp.get("neb_nsw") or 200)),
+            "POTIM": float(sp.get("neb_potim") if sp.get("neb_potim") is not None else 0.2),
+            "EDIFFG": float(sp.get("neb_ediffg") if sp.get("neb_ediffg") is not None else -0.05),
+            "ISYM": 0,
+            "IMAGES": n_img,
+            "SPRING": float(sp.get("neb_spring") if sp.get("neb_spring") is not None else -5.0),
+            "ICHAIN": 0,
+            "ISTART": 0, "ICHARG": 2,
+            "LWAVE": ".FALSE.", "LCHARG": ".FALSE.",
+        })
+        if sp.get("neb_ci", True):
+            d["LCLIMB"] = ".TRUE."
     else:
         d.update({
             "NSW": 0, "IBRION": -1, "ISIF": 2, "ISTART": 0, "ICHARG": 2,
@@ -174,11 +195,25 @@ def _render_extra_env_lines(node_cfg: dict[str, Any]) -> list[str]:
     return out
 
 
+def bader_post_vasp_lines() -> list[str]:
+    """集群端 Bader 后处理脚本段（有 bader/chgsum.pl 则就地算 ACF.dat，避免回传 1.5GB 电荷网格）。"""
+    return [
+        "if [ -f AECCAR0 ] && [ -f AECCAR2 ] && [ -f CHGCAR ]; then",
+        "  if command -v chgsum.pl >/dev/null 2>&1 && command -v bader >/dev/null 2>&1; then",
+        "    chgsum.pl AECCAR0 AECCAR2 > chgsum.out 2>&1 && bader CHGCAR -ref CHGCAR_sum > bader.out 2>&1 || true",
+        "  elif command -v bader >/dev/null 2>&1; then",
+        "    bader CHGCAR > bader.out 2>&1 || true",
+        "  fi",
+        "fi",
+    ]
+
+
 def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
                       mem_gb: Optional[int] = None,
                       potcar_remote_lines: Optional[list[str]] = None,
                       require_ld_library: bool = False,
-                      use_vasp6: bool = False) -> str:
+                      use_vasp6: bool = False,
+                      post_vasp_lines: Optional[list[str]] = None) -> str:
     """按集群调度族生成作业脚本（Slurm 必带显式 --mem；Torque 必带 machinefile）。"""
     scheduler = str(node_cfg.get("scheduler", "slurm")).lower()
     exe = (node_cfg.get("vasp6_exe") if use_vasp6 and node_cfg.get("vasp6_exe") else None) or node_cfg.get("vasp_exe", "vasp_std")
@@ -216,6 +251,9 @@ def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
             "NP=$(cat $PBS_NODEFILE | wc -l)",
             'echo "started $(date) NP=$NP"',
             f"{mpirun} -np $NP -machinefile $PBS_NODEFILE {exe} > vasp.out 2>&1",
+        ]
+        lines.extend(list(post_vasp_lines or []))
+        lines += [
             'echo "finished $(date)"',
             "",
         ]
@@ -246,4 +284,5 @@ def render_job_script(node_cfg: dict[str, Any], job_name: str, ppn: int,
     lines.extend(extra_env_lines)
     lines.extend(remote_lines)
     lines.append(f"mpirun -np \"$SLURM_NTASKS\" {exe} > vasp.out 2>&1")
+    lines.extend(list(post_vasp_lines or []))
     return "\n".join(lines) + "\n"

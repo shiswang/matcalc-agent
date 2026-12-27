@@ -354,4 +354,17 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
    - 支持两种接入形态：独立 CLI `mlip-info` / `mlip-preopt` 与配方编译期粗筛，以及在 VASP `spec.json`（顶层或单分支）设 `mlip_preopt` 实现首次提交前自动预弛豫（异常自动优雅回退原 POSCAR；MLIP 能量标为 `mlip_preopt_not_dft` 绝不混入 DFT 组/方程结算）；同时修复 `_canonical_poscar_and_meta` 保留 slab 的 `Selective dynamics` 标志。
    - **本机实测**：`mlip-info` 自动识别本机 `mattersim 1.2.1` 与 `mace 0.3.15`；扰动 NaCl 8 原子晶胞经真实 `MatterSimCalculator` 0.56 s 完成 20 步 FIRE 弛豫（`fmax 0.212 → 0.023 eV/Å`，`dE = -0.033 eV`）。
 2. **科研配方编译器（`recipes.py` + CLI `recipe`）**：
-   - 一键编译并经 `validate_spec_dict` 核验 5 类高频配方：`defect_formation`（对称去重不等价位点 + 分子参考态 + `equations` + 可选 MLIP Top-K）、`adsorption_sites`（top/bridge/hollow 位点 + 保留 slab `Selective dynamics` + 分子参考 + 可选 MLIP 预筛）、`dos_band`、`aimd_arrhenius`（含 H 自动选 `POTIM=0.5 fs`）与 `convergence_test`（每点独立物理指纹规格包）。
+   - 一键编译并经 `validate_spec_dict` 核验 6 类高频配方：`defect_formation`（对称去重不等价位点 + 分子参考态 + `equations` + 可选 MLIP Top-K）、`adsorption_sites`（top/bridge/hollow 位点 + 保留 slab `Selective dynamics` + 分子参考 + 可选 MLIP 预筛）、`dos_band`、`aimd_arrhenius`（含 H 自动选 `POTIM=0.5 fs`）、`convergence_test`（每点独立物理指纹规格包）与 `neb_barrier`。
+
+---
+
+## 13. 表征阶段扩展：Bader 电荷转移与 CI-NEB 迁移势垒（Phase 2，2026-12-27）
+
+1. **Bader 电荷分析（`stage="bader"` / `want_bader=True`）**：
+   - 支持独立 `stage="bader"` 及在 `relax`/`static` 分支设 `want_bader: true` 自动派生 `<root>__bader`（可与 `want_dos: true` 共存，二者均不污染组能量结算）；
+   - `INCAR` 强制校验 `NSW=0, LAECHG=.TRUE., LCHARG=.TRUE.`；作业脚本自动附带集群侧 `chgsum.pl` + `bader` 后处理段（就地生成 `ACF.dat`，避免下载 1.5 GB 原始电荷密度网格），回收阶段只拉小文件 `ACF.dat`/`POTCAR`/`OUTCAR`；
+   - `extract_bader_summary` 按 POSCAR 元素块展开 `ZVAL` 计算逐原子与逐物种净电荷 $\Delta q = Z_{\text{VAL}} - n_{\text{Bader}}$ 与守恒校验 $\Sigma\Delta q$，落盘 `bader_charges.csv` / `bader_summary.json`，汇总入 `summary["bader_results"]`、`report.md` 与 `check-grounding`。
+2. **CI-NEB 迁移势垒（`stage="neb"` + `neb_barrier` 配方）**：
+   - 编译与校验期调用 `_endpoint_check` 拦截原子数/物种序错位（`NEB_ENDPOINT_MISMATCH`），并强制校验 `ppn % neb_images == 0`（`NEB_PPN_NOT_DIVISIBLE`）；
+   - 生成/上传 `00..0{N+1}/POSCAR`（最小镜像线性插值或 IDPP，保留 `Selective dynamics`），`INCAR` 写入 `IBRION=3, IMAGES, SPRING, ICHAIN=0, ISYM=0` 与可选 `LCLIMB=.TRUE.`；
+   - `collect_outputs` 回收 `01..0N/{OUTCAR,CONTCAR,OSZICAR}`；`audit_neb_outputs` 逐 image 审计协议/SCF/最大受力，未达 `|EDIFFG|` 时按 `max_ionic_resumes` 有界触发 `RESUME_NEB`（用各 image `CONTCAR` 续算）；自动关联端点分支能量计算正向/逆向势垒与反应能，绘制 `neb_profile.png` + `neb_profile.txt` 并纳入 `check-grounding`。

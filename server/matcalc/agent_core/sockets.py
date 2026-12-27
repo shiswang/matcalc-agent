@@ -166,6 +166,28 @@ def collect_verified_numbers(summary: dict[str, Any]) -> list[float]:
         for key in ("completed_steps", "target_steps", "mean_temp_K", "std_temp_K", "target_temp_K", "potim_fs"):
             if ar.get(key) is not None:
                 verified.add(float(ar[key]))
+    for br in (summary.get("bader_results") or {}).values():
+        for key in ("energy_eV", "n_atoms", "total_electrons", "vacuum_charge", "total_dq_sum"):
+            if br.get(key) is not None:
+                verified.add(float(br[key]))
+        for sp_st in (br.get("species_stats") or {}).values():
+            for key in ("mean_dq", "min_dq", "max_dq"):
+                if sp_st.get(key) is not None:
+                    verified.add(float(sp_st[key]))
+    for nr in (summary.get("neb_results") or {}).values():
+        for key in ("n_images", "init_energy_eV", "final_energy_eV", "saddle_energy_eV",
+                    "forward_barrier_eV", "reverse_barrier_eV", "reaction_energy_eV", "max_force_eV_A"):
+            if nr.get(key) is not None:
+                verified.add(float(nr[key]))
+        for img in (nr.get("images") or []):
+            if img.get("energy_eV") is not None:
+                verified.add(float(img["energy_eV"]))
+            if img.get("max_force_eV_A") is not None:
+                verified.add(float(img["max_force_eV_A"]))
+    for eq in (summary.get("equations") or {}).values():
+        for key in ("value_eV", "min_peer_gap_eV"):
+            if eq.get(key) is not None:
+                verified.add(float(eq[key]))
     return sorted(verified)
 
 

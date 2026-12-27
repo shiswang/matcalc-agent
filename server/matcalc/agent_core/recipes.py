@@ -39,6 +39,7 @@ SUPPORTED_RECIPES = (
     "dos_band",
     "aimd_arrhenius",
     "convergence_test",
+    "neb_barrier",
 )
 
 # 常见气相小分子/单原子参考态几何（笛卡尔坐标 Å，用于自动装入 15 Å 立方盒）
@@ -738,6 +739,77 @@ def compile_convergence_test(
     }
 
 
+def compile_neb_barrier(
+    *,
+    project: str,
+    node: str = "hzw",
+    ppn: int = 15,
+    poscar_text: Optional[str] = None,
+    poscar_path: Optional[str] = None,
+    final_poscar_text: Optional[str] = None,
+    final_poscar_path: Optional[str] = None,
+    images: int = 5,
+    method: str = "linear",
+    ci: bool = True,
+    ediffg: float = -0.05,
+    include_endpoints: bool = True,
+    task_id: Optional[str] = None,
+    run_id: Optional[str] = None,
+    auto_submit: bool = False,
+    contract_overrides: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """编译 CI-NEB 迁移势垒规格（自动校验端点一致性、对齐 ppn 为 images 整数倍，可选关联端点静态参考）。"""
+    raw_i = _load_poscar_text(poscar_text, poscar_path)
+    raw_f = _load_poscar_text(final_poscar_text, final_poscar_path)
+    st_i = Poscar.from_str(raw_i).structure
+    sd_i = parse_poscar_selective_dynamics(raw_i)
+    st_f = Poscar.from_str(raw_f).structure
+    sd_f = parse_poscar_selective_dynamics(raw_f)
+    pos_i = _structure_to_vasp5(st_i, sd_flags=sd_i)
+    pos_f = _structure_to_vasp5(st_f, sd_flags=sd_f)
+
+    n_img = max(1, int(images))
+    eff_ppn = max(n_img, (max(1, int(ppn)) // n_img) * n_img)
+    all_sp = {s.specie.symbol for s in st_i}
+    formula = safe_component(st_i.composition.reduced_formula, "branch_id")
+    contract = default_contract_for_species(
+        all_sp, align_mp=False, encut=450, ismear=0, sigma=0.05,
+        kpoints_grid=[1, 1, 1], name=f"recipe_neb_{formula}",
+    )
+    if contract_overrides:
+        contract.update(contract_overrides)
+
+    branches: list[dict[str, Any]] = []
+    neb_br: dict[str, Any] = {
+        "id": f"neb_{formula}", "group": "neb", "stage": "neb",
+        "neb_images": n_img, "neb_method": str(method).lower(),
+        "neb_ci": bool(ci), "neb_ediffg": float(ediffg),
+        "poscar_text": pos_i, "neb_final_poscar": pos_f,
+    }
+    if include_endpoints:
+        branches.append({"id": "ep_init", "group": "endpoints", "stage": "static", "coeff": -1.0, "poscar_text": pos_i})
+        branches.append({"id": "ep_final", "group": "endpoints", "stage": "static", "coeff": 1.0, "poscar_text": pos_f})
+        neb_br["neb_init_branch"] = "ep_init"
+        neb_br["neb_final_branch"] = "ep_final"
+    branches.append(neb_br)
+
+    spec: dict[str, Any] = {
+        "project": safe_component(project, "project"),
+        "task_id": safe_component(task_id or f"neb_{formula}", "task_id"),
+        "label": f"recipe_neb_{formula}_{n_img}img",
+        "node": str(node),
+        "ppn": eff_ppn,
+        "auto_submit": bool(auto_submit),
+        "contract": contract,
+        "branches": branches,
+        "recipe_meta": {"recipe": "neb_barrier", "images": n_img, "method": str(method).lower(), "ci": bool(ci)},
+    }
+    if run_id:
+        spec["run_id"] = safe_component(run_id, "run_id")
+    val = validate_spec_dict(spec)
+    return {"ok": not val["errors"], "spec": spec, "validation": val}
+
+
 def compile_recipe(kind: str, **kwargs: Any) -> dict[str, Any]:
     k = str(kind or "").strip().lower()
     dispatch = {
@@ -746,6 +818,7 @@ def compile_recipe(kind: str, **kwargs: Any) -> dict[str, Any]:
         "dos_band": compile_dos_band,
         "aimd_arrhenius": compile_aimd_arrhenius,
         "convergence_test": compile_convergence_test,
+        "neb_barrier": compile_neb_barrier,
     }
     if k not in dispatch:
         raise ValueError(f"不支持的配方类型 {kind!r}，可选: {', '.join(SUPPORTED_RECIPES)}")

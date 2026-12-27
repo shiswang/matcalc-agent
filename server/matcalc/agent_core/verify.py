@@ -326,9 +326,9 @@ def audit_input_set(input_dir: os.PathLike | str, contract: ProtocolContract,
     if "NSW" in incar:
         try:
             nsw = int(float(incar["NSW"].split()[0]))
-            if stage in ("static", "dos") and nsw != 0:
+            if stage in ("static", "dos", "bader") and nsw != 0:
                 out.append(make_finding("error", "INPUT_STAGE_MISMATCH", f"{stage} 阶段但 INCAR NSW={nsw}（非 0）"))
-            if stage in ("relax", "aimd") and nsw <= 0:
+            if stage in ("relax", "aimd", "neb") and nsw <= 0:
                 out.append(make_finding("error", "INPUT_STAGE_MISMATCH", f"{stage} 阶段但 INCAR NSW={nsw}（须 >0）"))
         except (ValueError, IndexError):
             pass
@@ -341,6 +341,28 @@ def audit_input_set(input_dir: os.PathLike | str, contract: ProtocolContract,
             out.append(make_finding("error", "INPUT_STAGE_MISMATCH", "aimd 阶段缺少合法 IBRION=0"))
     if stage == "dos" and "LORBIT" not in incar:
         out.append(make_finding("warn", "DOS_LORBIT_MISSING", "DOS 阶段建议设置 LORBIT=11 以便投影态密度分析"))
+    if stage == "bader":
+        if str(incar.get("LAECHG", "")).strip().upper() not in (".TRUE.", "T", "TRUE"):
+            out.append(make_finding("error", "BADER_LAECHG_MISSING", "Bader 阶段必须设置 LAECHG = .TRUE. 以输出全电子核电荷 AECCAR0/2"))
+        if str(incar.get("LCHARG", "")).strip().upper() not in (".TRUE.", "T", "TRUE"):
+            out.append(make_finding("error", "BADER_LCHARG_MISSING", "Bader 阶段必须设置 LCHARG = .TRUE. 以输出 CHGCAR"))
+    if stage == "neb":
+        try:
+            n_img = int(float(incar.get("IMAGES", "0").split()[0]))
+        except (ValueError, IndexError):
+            n_img = 0
+        if n_img < 1:
+            out.append(make_finding("error", "NEB_IMAGES_MISSING", "NEB 阶段必须设置 IMAGES >= 1"))
+        else:
+            for idx in range(n_img + 2):
+                img_pos = d / f"{idx:02d}" / "POSCAR"
+                if not img_pos.is_file():
+                    out.append(make_finding("error", "NEB_IMAGE_DIR_MISSING", f"NEB 缺少 image 目录文件 {idx:02d}/POSCAR"))
+        try:
+            if int(float(incar.get("ISYM", "2").split()[0])) != 0:
+                out.append(make_finding("error", "NEB_ISYM_NONZERO", "NEB 阶段必须设置 ISYM = 0"))
+        except (ValueError, IndexError):
+            out.append(make_finding("error", "NEB_ISYM_NONZERO", "NEB 阶段缺少合法 ISYM = 0"))
 
     potcar_file = d / "POTCAR"
     if potcar_file.is_file():
@@ -474,11 +496,11 @@ def audit_outcar(text: str, contract: ProtocolContract, species_order: list[str]
         elif abs(d["cores"] - expected_cores) > 0:
             out.append(make_finding("warn", "CORE_COUNT_DIFFERS", f"预期 {expected_cores} 核，实际报告 {d['cores']} 核"))
 
-    # 5. 阶段一致性（NSW=-1 属弛豫合法值；static/dos 必须 NSW=0；relax/aimd 不能 NSW=0）
+    # 5. 阶段一致性（NSW=-1 属弛豫合法值；static/dos/bader 必须 NSW=0；relax/aimd/neb 不能 NSW=0）
     if d["nsw"] is not None:
-        if stage in ("static", "dos") and d["nsw"] != 0:
+        if stage in ("static", "dos", "bader") and d["nsw"] != 0:
             out.append(make_finding("error", "OUTCAR_STAGE_MISMATCH", f"期望 {stage}，OUTCAR NSW={d['nsw']} 非 0"))
-        elif stage in ("relax", "aimd") and d["nsw"] == 0:
+        elif stage in ("relax", "aimd", "neb") and d["nsw"] == 0:
             out.append(make_finding("error", "OUTCAR_STAGE_MISMATCH", f"期望 {stage}，OUTCAR NSW=0"))
 
     # 6. 收敛与结束状态
@@ -664,3 +686,251 @@ def extract_dos_summary(collected_dir: os.PathLike | str,
         except (OSError, ValueError):
             pass
     return res
+
+
+def _extract_zvals(potcar_path: Optional[Path] = None, outcar_text: str = "") -> list[float]:
+    """从 POTCAR 或 OUTCAR 提取逐元素段 ZVAL 价电子数。"""
+    if potcar_path and potcar_path.is_file():
+        zvals = [float(x) for x in re.findall(r"ZVAL\s*=\s*([-\d.]+)", potcar_path.read_text(encoding="utf-8", errors="replace"))]
+        if zvals:
+            return zvals
+    if outcar_text:
+        m = re.search(r"ZVAL\s*=\s*([^\n]+)", outcar_text)
+        if m:
+            vals = _parse_float_list(m.group(1))
+            if vals:
+                return vals
+    return []
+
+
+def extract_bader_summary(collected_dir: os.PathLike | str,
+                          species_order: list[str],
+                          counts: list[int],
+                          potcar_path: Optional[os.PathLike | str] = None,
+                          outcar_text: str = "") -> dict[str, Any]:
+    """解析 Bader ACF.dat 并按 POSCAR 元素块展开 ZVAL 计算逐原子/逐物种净电荷 Δq = ZVAL − n_Bader。"""
+    import csv as _csv
+    import json as _json
+
+    cdir = Path(collected_dir)
+    acf_p = cdir / "ACF.dat"
+    pot_p = Path(potcar_path) if potcar_path else (cdir / "POTCAR")
+    if not pot_p.is_file():
+        alt_pot = cdir.parent / "input" / "POTCAR"
+        if alt_pot.is_file():
+            pot_p = alt_pot
+
+    res: dict[str, Any] = {
+        "has_acf": acf_p.is_file() and acf_p.stat().st_size > 0,
+        "acf_path": str(acf_p.resolve()) if acf_p.is_file() else None,
+        "n_atoms": 0,
+        "total_electrons": None,
+        "vacuum_charge": None,
+        "total_dq_sum": None,
+        "species_stats": {},
+        "bader_csv": None,
+        "bader_json": None,
+    }
+    if not res["has_acf"]:
+        return res
+
+    atoms_raw: list[tuple[int, float, float, float]] = []
+    for ln in acf_p.read_text(encoding="utf-8", errors="replace").splitlines():
+        toks = ln.split()
+        if len(toks) >= 7 and toks[0].isdigit():
+            try:
+                atoms_raw.append((int(toks[0]), float(toks[4]), float(toks[5]), float(toks[6])))
+            except ValueError:
+                continue
+        elif "VACUUM CHARGE" in ln and ":" in ln:
+            try:
+                res["vacuum_charge"] = round(float(ln.split(":")[1].strip()), 6)
+            except ValueError:
+                pass
+        elif "NUMBER OF ELECTRONS" in ln and ":" in ln:
+            try:
+                res["total_electrons"] = round(float(ln.split(":")[1].strip()), 6)
+            except ValueError:
+                pass
+
+    res["n_atoms"] = len(atoms_raw)
+    if not atoms_raw:
+        return res
+
+    zvals = _extract_zvals(pot_p if pot_p.is_file() else None, outcar_text=outcar_text)
+    per_atom_species: list[str] = [el for el, cnt in zip(species_order, counts) for _ in range(int(cnt))]
+    per_atom_zval: list[Optional[float]] = []
+    if len(zvals) == len(species_order):
+        per_atom_zval = [float(z) for z, cnt in zip(zvals, counts) for _ in range(int(cnt))]
+    else:
+        per_atom_zval = [None] * len(atoms_raw)
+
+    rows = []
+    by_sp: dict[str, list[float]] = {}
+    dq_all: list[float] = []
+    for i, (idx, q_bader, dmin, vol) in enumerate(atoms_raw):
+        sp = per_atom_species[i] if i < len(per_atom_species) else "?"
+        zv = per_atom_zval[i] if i < len(per_atom_zval) else None
+        dq = round(zv - q_bader, 4) if zv is not None else None
+        if dq is not None:
+            dq_all.append(dq)
+            by_sp.setdefault(sp, []).append(dq)
+        rows.append({
+            "atom_index": idx, "species": sp,
+            "bader_electrons": round(q_bader, 4),
+            "zval": zv, "net_charge_dq": dq,
+            "min_dist_A": round(dmin, 4), "atomic_vol_A3": round(vol, 4),
+        })
+
+    if dq_all:
+        res["total_dq_sum"] = round(sum(dq_all), 4)
+    for sp, vals in by_sp.items():
+        res["species_stats"][sp] = {
+            "count": len(vals),
+            "mean_dq": round(sum(vals) / len(vals), 4),
+            "min_dq": round(min(vals), 4),
+            "max_dq": round(max(vals), 4),
+        }
+
+    csv_p = cdir / "bader_charges.csv"
+    with open(csv_p, "w", encoding="utf-8-sig", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=["atom_index", "species", "bader_electrons", "zval", "net_charge_dq", "min_dist_A", "atomic_vol_A3"])
+        w.writeheader()
+        w.writerows(rows)
+    res["bader_csv"] = str(csv_p.resolve())
+
+    json_p = cdir / "bader_summary.json"
+    json_p.write_text(_json.dumps({**res, "atoms": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
+    res["bader_json"] = str(json_p.resolve())
+    return res
+
+
+def audit_neb_outputs(collected_dir: os.PathLike | str,
+                      contract: ProtocolContract,
+                      species_order: list[str],
+                      neb_spec: dict[str, Any],
+                      expected_cores: Optional[int] = None,
+                      vasp_out_text: str = "") -> tuple[list[Finding], dict[str, Any]]:
+    """逐 image 审计 NEB 回收目录（01..0N），核验协议/SCF/受力收敛并提取正向与逆向势垒。"""
+    cdir = Path(collected_dir)
+    n_images = max(1, int(neb_spec.get("neb_images") or 5))
+    f_tol = abs(float(neb_spec.get("neb_ediffg") or -0.05))
+    e_init = neb_spec.get("init_energy_eV")
+    e_final = neb_spec.get("final_energy_eV")
+    cores_per_img = (max(1, int(expected_cores) // n_images) if expected_cores and expected_cores >= n_images else None)
+
+    findings: list[Finding] = []
+    img_rows: list[dict[str, Any]] = []
+    missing_imgs: list[str] = []
+    unconv_imgs: list[str] = []
+    contcars: dict[str, str] = {}
+
+    for idx in range(1, n_images + 1):
+        tag = f"{idx:02d}"
+        idir = cdir / tag
+        op = idir / "OUTCAR"
+        cp = idir / "CONTCAR"
+        if cp.is_file() and cp.stat().st_size > 20:
+            contcars[tag] = str(cp.resolve())
+        if not op.is_file() or op.stat().st_size == 0:
+            missing_imgs.append(tag)
+            findings.append(make_finding("error", "NEB_IMAGE_OUTCAR_MISSING", f"NEB 中间 image {tag} 缺少 OUTCAR", image=tag))
+            continue
+        txt = op.read_text(encoding="utf-8", errors="replace")
+        d = parse_outcar(txt, species_order=species_order, vasp_out_text=vasp_out_text)
+        # 逐 image 协议与 SCF 审计（不直接用 relax 离子判据，而是按 NEB 受力阈值统一判定）
+        f_img = audit_outcar(
+            txt, contract, species_order, stage="neb",
+            expected_cores=cores_per_img, vasp_out_text=vasp_out_text,
+        )
+        for fi in f_img:
+            if fi.severity == "error":
+                findings.append(make_finding("error", fi.code, f"[image {tag}] {fi.message}", image=tag, **(fi.detail or {})))
+        en = d["sigma0_ev"] if d["sigma0_ev"] is not None else d["toten_ev"]
+        mf = d.get("max_force_ev_a")
+        img_conv = bool(d["ionic_converged"] or (mf is not None and mf <= f_tol))
+        if not img_conv:
+            unconv_imgs.append(tag)
+        img_rows.append({
+            "image": tag, "energy_eV": en, "max_force_eV_A": mf,
+            "ionic_converged": img_conv, "electronic_converged": d["electronic_converged"],
+            "outcar_path": str(op.resolve()),
+        })
+
+    if unconv_imgs and not any(f.code in ("OUTCAR_SCF_NOT_CONVERGED", "OUTCAR_NO_NORMAL_END") for f in findings):
+        findings.append(make_finding(
+            "error", "OUTCAR_IONIC_NOT_CONVERGED",
+            f"NEB 以下 image 受力尚未达到 |EDIFFG|={f_tol:g} eV/Å: {', '.join(unconv_imgs)}",
+            unconverged_images=unconv_imgs, force_tol=f_tol,
+        ))
+
+    valid_energies = [(r["image"], float(r["energy_eV"])) for r in img_rows if r.get("energy_eV") is not None]
+    saddle_img, saddle_e = (max(valid_energies, key=lambda x: x[1]) if valid_energies else (None, None))
+    forces = [float(r["max_force_eV_A"]) for r in img_rows if r.get("max_force_eV_A") is not None]
+    max_f = round(max(forces), 5) if forces else None
+
+    fwd_barrier = round(saddle_e - float(e_init), 6) if (saddle_e is not None and e_init is not None) else None
+    rev_barrier = round(saddle_e - float(e_final), 6) if (saddle_e is not None and e_final is not None) else None
+    rxn_e = round(float(e_final) - float(e_init), 6) if (e_init is not None and e_final is not None) else None
+
+    # 绘制 NEB 势能面剖面图 + txt 数据表
+    profile_png = None
+    profile_txt = None
+    if valid_energies:
+        pts_x: list[int] = []
+        pts_y: list[float] = []
+        if e_init is not None:
+            pts_x.append(0)
+            pts_y.append(float(e_init))
+        for tag, ev_i in valid_energies:
+            pts_x.append(int(tag))
+            pts_y.append(ev_i)
+        if e_final is not None:
+            pts_x.append(n_images + 1)
+            pts_y.append(float(e_final))
+        e_ref = pts_y[0]
+        rel_y = [round(y - e_ref, 6) for y in pts_y]
+        txt_p = cdir / "neb_profile.txt"
+        lines = ["# image\tenergy_eV\trel_energy_eV"] + [f"{x:02d}\t{y:.6f}\t{ry:.6f}" for x, y, ry in zip(pts_x, pts_y, rel_y)]
+        txt_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        profile_txt = str(txt_p.resolve())
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+
+            fig, ax = plt.subplots(figsize=(6, 4.0), dpi=140)
+            ax.plot(pts_x, rel_y, "o-", color="#2b6cb0", lw=1.6, ms=6)
+            ax.axhline(0.0, color="gray", ls="--", lw=0.7)
+            ax.set_xlabel("Reaction Coordinate (Image)")
+            ax.set_ylabel("Relative Energy (eV)")
+            title = "NEB Energy Profile"
+            if fwd_barrier is not None:
+                title += f" (Ea_fwd = {fwd_barrier:.3f} eV)"
+            ax.set_title(title)
+            fig.tight_layout()
+            png_p = cdir / "neb_profile.png"
+            fig.savefig(str(png_p))
+            plt.close(fig)
+            profile_png = str(png_p.resolve())
+        except Exception:  # noqa: BLE001
+            pass
+
+    neb_summary: dict[str, Any] = {
+        "n_images": n_images,
+        "images": img_rows,
+        "missing_images": missing_imgs,
+        "unconverged_images": unconv_imgs,
+        "init_energy_eV": float(e_init) if e_init is not None else None,
+        "final_energy_eV": float(e_final) if e_final is not None else None,
+        "saddle_image": saddle_img,
+        "saddle_energy_eV": round(saddle_e, 6) if saddle_e is not None else None,
+        "forward_barrier_eV": fwd_barrier,
+        "reverse_barrier_eV": rev_barrier,
+        "reaction_energy_eV": rxn_e,
+        "max_force_eV_A": max_f,
+        "neb_contcars": contcars,
+        "profile_png": profile_png,
+        "profile_txt": profile_txt,
+    }
+    return findings, neb_summary

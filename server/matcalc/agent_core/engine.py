@@ -26,6 +26,7 @@ try:
     from .contract import ProtocolContract
     from .inputs import (
         ALLOWED_RENDER_OVERRIDES,
+        bader_post_vasp_lines,
         node_needs_ld_library,
         render_incar,
         render_job_script,
@@ -45,13 +46,22 @@ try:
         make_gate_id,
     )
     from .types import Finding
-    from .verify import audit_input_set, audit_outcar, extract_dos_summary, parse_aimd_trace, parse_outcar
+    from .verify import (
+        audit_input_set,
+        audit_neb_outputs,
+        audit_outcar,
+        extract_bader_summary,
+        extract_dos_summary,
+        parse_aimd_trace,
+        parse_outcar,
+    )
 except ImportError:  # pragma: no cover
     from matcalc.agent_core.backends import SshBackend, make_job_name, remote_attempt_path
     from matcalc.agent_core.cache import CacheIndex, cache_key
     from matcalc.agent_core.contract import ProtocolContract
     from matcalc.agent_core.inputs import (
         ALLOWED_RENDER_OVERRIDES,
+        bader_post_vasp_lines,
         node_needs_ld_library,
         render_incar,
         render_job_script,
@@ -71,7 +81,15 @@ except ImportError:  # pragma: no cover
         make_gate_id,
     )
     from matcalc.agent_core.types import Finding
-    from matcalc.agent_core.verify import audit_input_set, audit_outcar, extract_dos_summary, parse_aimd_trace, parse_outcar
+    from matcalc.agent_core.verify import (
+        audit_input_set,
+        audit_neb_outputs,
+        audit_outcar,
+        extract_bader_summary,
+        extract_dos_summary,
+        parse_aimd_trace,
+        parse_outcar,
+    )
 
 
 ALLOWED_SPEC_TOP_KEYS = {
@@ -220,10 +238,26 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         seen_ids.add(bid)
 
         stage = str(rb.get("stage", "relax"))
-        if stage not in ("relax", "static", "dos", "aimd"):
-            raise ValueError(f"分支 {bid} stage 须为 relax / static / dos / aimd，收到 {stage!r}")
+        if stage not in ("relax", "static", "dos", "aimd", "bader", "neb"):
+            raise ValueError(f"分支 {bid} stage 须为 relax / static / dos / aimd / bader / neb，收到 {stage!r}")
         want_static = bool(rb.get("want_static", stage == "relax"))
         want_dos = bool(rb.get("want_dos", False))
+        want_bader = bool(rb.get("want_bader", False))
+        neb_images = int(rb.get("neb_images", 5)) if stage == "neb" else None
+        if stage == "neb" and (neb_images is None or neb_images < 1 or neb_images > 32):
+            raise ValueError(f"分支 {bid} neb_images 须在 1..32")
+        neb_method = str(rb.get("neb_method", "linear")).lower() if stage == "neb" else None
+        if neb_method is not None and neb_method not in ("linear", "idpp"):
+            raise ValueError(f"分支 {bid} neb_method 须为 linear 或 idpp")
+        neb_ci = bool(rb.get("neb_ci", True)) if stage == "neb" else None
+        neb_spring = float(rb.get("neb_spring", -5.0)) if stage == "neb" else None
+        neb_ediffg = float(rb.get("neb_ediffg", -0.05)) if stage == "neb" else None
+        neb_potim = float(rb.get("neb_potim", 0.2)) if stage == "neb" else None
+        neb_nsw = int(rb.get("neb_nsw", 200)) if stage == "neb" else None
+        neb_init_energy = float(rb["neb_init_energy_eV"]) if rb.get("neb_init_energy_eV") is not None else None
+        neb_final_energy = float(rb["neb_final_energy_eV"]) if rb.get("neb_final_energy_eV") is not None else None
+        neb_init_branch = str(rb["neb_init_branch"]).strip() if rb.get("neb_init_branch") else None
+        neb_final_branch = str(rb["neb_final_branch"]).strip() if rb.get("neb_final_branch") else None
         dos_kpts = rb.get("dos_kpoints_grid")
         if dos_kpts is not None:
             if not isinstance(dos_kpts, list) or len(dos_kpts) != 3 or any(int(x) <= 0 for x in dos_kpts):
@@ -275,6 +309,34 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         except Exception as e:  # noqa: BLE001
             errors.append({"code": "POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
             continue
+        neb_final_sha = None
+        if stage == "neb":
+            try:
+                fin_canon, fin_sha, _, _ = _canonical_poscar_and_meta(
+                    poscar_text=rb.get("neb_final_poscar"), poscar_path=rb.get("neb_final_path"),
+                )
+            except Exception as e:  # noqa: BLE001
+                errors.append({"code": "NEB_FINAL_POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
+                continue
+            try:
+                from ..neb import _endpoint_check
+            except ImportError:  # pragma: no cover
+                from matcalc.neb import _endpoint_check
+            ep_errs, ep_warns, _, _, _ = _endpoint_check(canon, fin_canon)
+            for e_msg in ep_errs:
+                errors.append({"code": "NEB_ENDPOINT_MISMATCH", "severity": "error", "message": e_msg, "branch_id": bid})
+            for w_msg in ep_warns:
+                warnings.append({"code": "NEB_ENDPOINT_WARN", "severity": "warn", "message": w_msg, "branch_id": bid})
+            ppn_spec = max(1, int(spec.get("ppn", 16)))
+            if neb_images and (ppn_spec % neb_images != 0):
+                errors.append({
+                    "code": "NEB_PPN_NOT_DIVISIBLE", "severity": "error",
+                    "message": f"NEB 要求 MPI 总核数 ppn={ppn_spec} 必须能被 neb_images={neb_images} 整除",
+                    "detail": {"ppn": ppn_spec, "neb_images": neb_images}, "branch_id": bid,
+                })
+            structures[fin_sha] = fin_canon
+            neb_final_sha = fin_sha
+
         raw_b_mlip = rb.get("mlip_preopt")
         if raw_b_mlip is False:
             b_mlip = None
@@ -289,6 +351,12 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
             "id": bid, "group": str(rb.get("group") or "default"),
             "stage": stage, "want_static": want_static,
             "want_dos": want_dos, "dos_kpoints_grid": dos_kpts, "nedos": nedos,
+            "want_bader": want_bader,
+            "neb_images": neb_images, "neb_method": neb_method, "neb_ci": neb_ci,
+            "neb_spring": neb_spring, "neb_ediffg": neb_ediffg, "neb_potim": neb_potim, "neb_nsw": neb_nsw,
+            "neb_final_poscar_sha256": neb_final_sha,
+            "neb_init_energy_eV": neb_init_energy, "neb_final_energy_eV": neb_final_energy,
+            "neb_init_branch": neb_init_branch, "neb_final_branch": neb_final_branch,
             "aimd_steps": aimd_steps, "aimd_temp": aimd_temp, "aimd_temp_end": aimd_temp_end,
             "aimd_potim": aimd_potim, "aimd_ensemble": aimd_ensemble, "aimd_temp_tol_pct": aimd_temp_tol_pct,
             "coeff": float(rb.get("coeff", 1.0)),
@@ -453,11 +521,13 @@ class Engine:
                 **nb, "overrides": {}, "attempt": 0, "status": "planned",
                 "static_child_id": None, "static_child_spawned": False,
                 "dos_child_id": None, "dos_child_spawned": False, "dos_root_id": nb["id"],
+                "bader_child_id": None, "bader_child_spawned": False, "bader_root_id": nb["id"],
                 "parent_id": None,
-                "energy_for_group": not ((nb["stage"] == "relax" and nb["want_static"]) or nb["stage"] in ("dos", "aimd")),
+                "energy_for_group": not ((nb["stage"] == "relax" and nb["want_static"]) or nb["stage"] in ("dos", "aimd", "bader", "neb")),
                 "scf_retries": 0, "ionic_resumes": 0, "aimd_resumes": 0,
                 "extra_scf_budget": 0, "extra_ionic_budget": 0, "extra_aimd_budget": 0,
                 "aimd_completed_steps": 0, "aimd_xdatcar_segments": [],
+                "last_neb_contcars": {}, "neb_image_poscars": {},
                 "gate_seq": 0, "collect_attempts": 0, "recollect_seq": 0,
             }
             b_order.append(nb["id"])
@@ -851,6 +921,33 @@ class Engine:
         if action == "FAN_OUT_DOS":
             return self._spawn_dos_child(led, bid)
 
+        if action == "FAN_OUT_BADER":
+            return self._spawn_bader_child(led, bid)
+
+        if action == "RESUME_NEB":
+            st = led.load()
+            b = st["branches"][bid]
+            cmap = dict(b.get("last_neb_contcars") or {})
+            if not cmap:
+                return False
+            new_imgs: dict[str, str] = {}
+            for tag, p_str in sorted(cmap.items()):
+                cp = Path(p_str)
+                if cp.is_file():
+                    c_txt, _, _, _ = _canonical_poscar_and_meta(poscar_text=cp.read_text(encoding="utf-8", errors="replace"))
+                    new_imgs[tag] = c_txt
+            if not new_imgs:
+                return False
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                if bb.get("status") != "audited":
+                    raise _Rollback(False)
+                bb["neb_image_poscars"] = new_imgs
+                bb["ionic_resumes"] = int(bb.get("ionic_resumes", 0)) + 1
+                bb["resumed_from_contcar"] = True
+            self._prepare_draft(led, bid, contract, node_cfg, keep_status="inputs_ready")
+            return True
+
         if action == "MARK_VERIFIED":
             with led.edit() as s:
                 b = s["branches"][bid]
@@ -872,7 +969,7 @@ class Engine:
                          contract: ProtocolContract, ch: str) -> Optional[dict[str, Any]]:
         if not b.get("use_cache", True):
             return None
-        if b.get("stage") == "aimd":
+        if b.get("stage") in ("aimd", "neb"):
             return None
         if b.get("stage") == "relax" and b.get("want_static"):
             return None
@@ -907,7 +1004,7 @@ class Engine:
 
     def _store_cache_if_eligible(self, st: dict[str, Any], bid: str) -> None:
         b = st["branches"].get(bid)
-        if not b or not b.get("use_cache", True) or not b.get("energy_for_group") or b.get("stage") == "aimd":
+        if not b or not b.get("use_cache", True) or not b.get("energy_for_group") or b.get("stage") in ("aimd", "neb"):
             return
         ev = b.get("verified_evidence")
         if not ev or not ev.get("outcar_path"):
@@ -946,6 +1043,27 @@ class Engine:
                 "aimd_potim": b.get("aimd_potim", 1.0),
                 "aimd_ensemble": b.get("aimd_ensemble", "nvt"),
             })
+        if b.get("stage") == "neb":
+            n_img = max(1, int(b.get("neb_images") or 5))
+            stage_params.update({
+                "neb_images": n_img,
+                "neb_ci": bool(b.get("neb_ci", True)),
+                "neb_spring": b.get("neb_spring", -5.0),
+                "neb_ediffg": b.get("neb_ediffg", -0.05),
+                "neb_potim": b.get("neb_potim", 0.2),
+                "neb_nsw": b.get("neb_nsw", 200),
+            })
+            fin_sha = b.get("neb_final_poscar_sha256")
+            fin_text = st["structures"].get(fin_sha, pos_text) if fin_sha else pos_text
+            resumed_imgs = dict(b.get("neb_image_poscars") or {})
+            img_texts = self._build_neb_image_poscars(
+                pos_text, fin_text, n_img, method=str(b.get("neb_method") or "linear"),
+                resumed_images=resumed_imgs,
+            )
+            for idx, txt in enumerate(img_texts):
+                sub_d = target_dir / f"{idx:02d}"
+                sub_d.mkdir(parents=True, exist_ok=True)
+                (sub_d / "POSCAR").write_text(txt, encoding="utf-8", newline="\n")
         incar_text = render_incar(b_contract, b["species_order"], b["stage"],
                                   overrides=b.get("overrides") or {}, counts=b.get("counts"),
                                   stage_params=stage_params)
@@ -957,11 +1075,13 @@ class Engine:
             "job.sbatch" if scheduler == "slurm" else "job.pbs"
         )
         ppn_eff = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64)))
+        post_lines = bader_post_vasp_lines() if b.get("stage") == "bader" else None
         job_script = render_job_script(
             node_cfg, job_name=job_name, ppn=ppn_eff,
             mem_gb=int(st["mem_gb"]) if scheduler == "slurm" else None,
             require_ld_library=node_needs_ld_library(node_cfg),
             use_vasp6=bool(st.get("use_vasp6", False)),
+            post_vasp_lines=post_lines,
         )
         (target_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
 
@@ -1140,6 +1260,8 @@ class Engine:
                 for f in src_draft.iterdir():
                     if f.is_file():
                         shutil.copy2(f, in_dir / f.name)
+                    elif f.is_dir():
+                        shutil.copytree(f, in_dir / f.name, dirs_exist_ok=True)
         else:
             src_draft = led.branch_dir(bid) / "draft"
             tmp_in = attempt_dir / f"input.tmp.{os.getpid()}"
@@ -1150,11 +1272,13 @@ class Engine:
             os.rename(tmp_in, in_dir)
 
         ppn_eff = min(int(st2["ppn"]), int(node_cfg.get("max_ppn", 64)))
+        post_lines = bader_post_vasp_lines() if b2.get("stage") == "bader" else None
         job_script = render_job_script(
             node_cfg, job_name=job_name, ppn=ppn_eff,
             mem_gb=int(st2["mem_gb"]) if scheduler == "slurm" else None,
             require_ld_library=node_needs_ld_library(node_cfg),
             use_vasp6=bool(st2.get("use_vasp6", False)),
+            post_vasp_lines=post_lines,
         )
         (in_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
 
@@ -1277,6 +1401,57 @@ class Engine:
             }
         return cls, ev, findings
 
+    def _build_neb_image_poscars(self, init_poscar: str, final_poscar: str, images: int,
+                                 method: str = "linear",
+                                 resumed_images: Optional[dict[str, str]] = None) -> list[str]:
+        """生成 00..0{images+1} 全部 POSCAR 文本（优先使用续算 CONTCAR，否则 IDPP/linear 插值并保留 SD）。"""
+        from pymatgen.core import Lattice, Structure
+        from pymatgen.io.vasp import Poscar
+        p_i = Poscar.from_str(init_poscar)
+        p_f = Poscar.from_str(final_poscar)
+        s_i, s_f = p_i.structure, p_f.structure
+        sd = p_i.selective_dynamics
+
+        mids_st: Optional[list[Structure]] = None
+        if method == "idpp":
+            try:
+                try:
+                    from ..neb import _idpp_intermediate_structures
+                except ImportError:  # pragma: no cover
+                    from matcalc.neb import _idpp_intermediate_structures
+                mids_st = _idpp_intermediate_structures(s_i, s_f, images)
+            except Exception:  # noqa: BLE001
+                mids_st = None
+        if mids_st is None:
+            mids_st = []
+            for k in range(1, images + 1):
+                t = k / (images + 1)
+                lat = Lattice((1.0 - t) * s_i.lattice.matrix + t * s_f.lattice.matrix)
+                fc = []
+                for r0, r1 in zip(s_i.frac_coords, s_f.frac_coords):
+                    dr = [float(b) - float(a) for a, b in zip(r0, r1)]
+                    dr = [d - round(d) for d in dr]
+                    fc.append([float(a) + t * d for a, d in zip(r0, dr)])
+                mids_st.append(Structure(lat, list(s_i.species), fc))
+
+        def _fmt(st_obj: Structure) -> str:
+            if sd is not None and len(sd) == len(st_obj):
+                raw_pos = Poscar(st_obj, selective_dynamics=sd).get_str()
+                c_txt, _, _, _ = _canonical_poscar_and_meta(poscar_text=raw_pos)
+                return c_txt
+            try:
+                from ..structures import _to_vasp5_poscar
+            except ImportError:  # pragma: no cover
+                from matcalc.structures import _to_vasp5_poscar
+            return _to_vasp5_poscar(st_obj)
+
+        out = [init_poscar]
+        for k, mst in enumerate(mids_st, start=1):
+            tag = f"{k:02d}"
+            out.append(resumed_images[tag] if (resumed_images and tag in resumed_images) else _fmt(mst))
+        out.append(final_poscar)
+        return out
+
     def _collect_and_audit(self, led: RunLedger, bid: str,
                            contract: ProtocolContract, node_cfg: dict[str, Any]) -> bool:
         st = led.load()
@@ -1302,10 +1477,65 @@ class Engine:
                     bb["status"] = "ready_collect"
                 return True
 
-        outcar_p = collected / "OUTCAR"
-        text = outcar_p.read_text(encoding="utf-8", errors="replace")
         vout_p = collected / "vasp.out"
         vout = vout_p.read_text(encoding="utf-8", errors="replace") if vout_p.is_file() else ""
+        if b.get("stage") == "neb":
+            b_contract = contract.for_branch(b)
+            expected_cores = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64)))
+            e_init = b.get("neb_init_energy_eV")
+            e_final = b.get("neb_final_energy_eV")
+            for key_b, is_init in ((b.get("neb_init_branch"), True), (b.get("neb_final_branch"), False)):
+                if key_b and key_b in st["branches"]:
+                    ref_b = st["branches"][key_b]
+                    if ref_b.get("static_child_id") and ref_b["static_child_id"] in st["branches"]:
+                        ref_b = st["branches"][ref_b["static_child_id"]]
+                    ref_ev = ref_b.get("verified_evidence") or ref_b.get("last_evidence") or {}
+                    if ref_ev.get("energy_ev") is not None:
+                        if is_init and e_init is None:
+                            e_init = float(ref_ev["energy_ev"])
+                        elif (not is_init) and e_final is None:
+                            e_final = float(ref_ev["energy_ev"])
+            neb_spec = {
+                "neb_images": int(b.get("neb_images") or 5),
+                "neb_ediffg": float(b.get("neb_ediffg") or -0.05),
+                "init_energy_eV": e_init,
+                "final_energy_eV": e_final,
+            }
+            findings, neb_sum = audit_neb_outputs(
+                collected, b_contract, b["species_order"], neb_spec,
+                expected_cores=expected_cores, vasp_out_text=vout,
+            )
+            cls = classify_outcar_failure(findings)
+            ev: dict[str, Any] = {
+                "energy_ev": neb_sum.get("saddle_energy_eV"),
+                "energy_source": "neb_saddle",
+                "audit_class": cls,
+                "contract_hash": st["contract_hash"],
+                "branch_contract_hash": b_contract.physics_fingerprint(),
+                "simulated": bool(getattr(self.backend, "is_simulated", False)),
+                "neb": neb_sum,
+                "ts": time.time(),
+            }
+            _atomic_write_json(attempt_dir / f"evidence_r{recollect_seq}.json", {
+                "branch_id": bid, "attempt": attempt, "audit_class": cls, "evidence": ev,
+                "findings": [f.to_dict() for f in findings],
+            })
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                bb["status"] = "audited"
+                bb["audit_class"] = cls
+                bb["last_audit_class"] = cls
+                bb["last_evidence"] = ev
+                bb["last_error_codes"] = [f.code for f in findings if f.severity == "error"]
+                bb["last_findings"] = [f.to_dict() for f in findings[:20]]
+                bb["last_neb_contcars"] = neb_sum.get("neb_contcars") or bb.get("last_neb_contcars") or {}
+                bb["next_collect_ts"] = 0.0
+                if cls == "ok":
+                    bb["verified_evidence"] = ev
+            return True
+
+        outcar_p = collected / "OUTCAR"
+        text = outcar_p.read_text(encoding="utf-8", errors="replace")
         osz_p = collected / "OSZICAR"
         osz_txt = osz_p.read_text(encoding="utf-8", errors="replace") if (b.get("stage") == "aimd" and osz_p.is_file()) else ""
         xdat_p = collected / "XDATCAR"
@@ -1318,6 +1548,10 @@ class Engine:
         ev["outcar_sha256"] = _sha256_file(outcar_p)
         if b.get("stage") == "dos" and cls == "ok":
             ev["dos"] = extract_dos_summary(collected, plot_out_dir=collected)
+        if b.get("stage") == "bader" and cls == "ok":
+            ev["bader"] = extract_bader_summary(
+                collected, b["species_order"], b["counts"], outcar_text=text,
+            )
         if b.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict):
             ev["aimd"]["xdatcar_path"] = (str(xdat_p.resolve()) if xdat_p.is_file() else None)
             ev["aimd"]["oszicar_path"] = (str(osz_p.resolve()) if osz_p.is_file() else None)
@@ -1424,6 +1658,9 @@ class Engine:
                     "nedos": int(b.get("nedos", 2000)),
                     "dos_child_id": None, "dos_child_spawned": False,
                     "dos_root_id": b.get("dos_root_id") or bid,
+                    "want_bader": bool(b.get("want_bader", False)),
+                    "bader_child_id": None, "bader_child_spawned": False,
+                    "bader_root_id": b.get("bader_root_id") or bid,
                     "coeff": b["coeff"], "is_reference": b["is_reference"],
                     "reference_mode": b.get("reference_mode"),
                     "ref_kpoints_grid": b.get("ref_kpoints_grid"),
@@ -1444,6 +1681,7 @@ class Engine:
             bb["static_child_id"] = child_id
             bb["static_child_spawned"] = True
             bb["dos_child_spawned"] = True  # 交由 static 子分支在收敛后派生 DOS
+            bb["bader_child_spawned"] = True  # 交由 static 子分支在收敛后派生 Bader
             bb["status"] = "verified"
             bb["verified_at"] = time.time()
             bb["energy_for_group"] = False
@@ -1490,6 +1728,55 @@ class Engine:
             bb = s["branches"][bid]
             bb["dos_child_id"] = child_id
             bb["dos_child_spawned"] = True
+            # 若同一父分支还设了 want_bader，留待下一拍继续派生 Bader，不急着标 verified
+            if not (bb.get("want_bader") and not bb.get("bader_child_spawned")):
+                bb["status"] = "verified"
+                bb["verified_at"] = time.time()
+                if bb.get("last_evidence"):
+                    bb["verified_evidence"] = bb["last_evidence"]
+        if not (led.load()["branches"][bid].get("want_bader") and not led.load()["branches"][bid].get("bader_child_spawned")):
+            self._store_cache_if_eligible(led.load(), bid)
+        return True
+
+    def _spawn_bader_child(self, led: RunLedger, bid: str) -> bool:
+        st = led.load()
+        b = st["branches"][bid]
+        contcar_p = Path(b.get("last_contcar_path") or "")
+        if contcar_p.is_file():
+            canon, pos_sha, sp_order, counts = _canonical_poscar_and_meta(
+                poscar_text=contcar_p.read_text(encoding="utf-8", errors="replace")
+            )
+        else:
+            pos_sha = b["poscar_sha256"]
+            canon = st["structures"][pos_sha]
+            sp_order, counts = b["species_order"], b["counts"]
+        root_id = b.get("bader_root_id") or bid
+        child_id = f"{root_id}__bader"
+        inherit_overrides = {k: v for k, v in (b.get("overrides") or {}).items() if k in ALLOWED_RENDER_OVERRIDES}
+        with led.edit() as s:
+            if child_id not in s["branches"]:
+                s["branches"][child_id] = {
+                    "id": child_id, "group": b["group"], "stage": "bader", "want_static": False,
+                    "want_dos": False, "want_bader": False,
+                    "dos_child_id": None, "dos_child_spawned": True, "dos_root_id": root_id,
+                    "bader_child_id": None, "bader_child_spawned": True, "bader_root_id": root_id,
+                    "coeff": 0.0, "is_reference": False,
+                    "reference_mode": None, "ref_kpoints_grid": None,
+                    "ref_ismear": None, "ref_sigma": None,
+                    "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
+                    "species_order": sp_order, "counts": counts,
+                    "overrides": inherit_overrides, "attempt": 0, "status": "planned",
+                    "static_child_id": None, "static_child_spawned": True, "parent_id": bid,
+                    "energy_for_group": False, "use_cache": b.get("use_cache", True),
+                    "scf_retries": 0, "ionic_resumes": 0,
+                    "extra_scf_budget": 0, "extra_ionic_budget": 0,
+                    "gate_seq": 0, "collect_attempts": 0, "recollect_seq": 0,
+                }
+                s["branch_order"].append(child_id)
+            s["structures"][pos_sha] = canon
+            bb = s["branches"][bid]
+            bb["bader_child_id"] = child_id
+            bb["bader_child_spawned"] = True
             bb["status"] = "verified"
             bb["verified_at"] = time.time()
             if bb.get("last_evidence"):
@@ -1785,6 +2072,51 @@ class Engine:
                 "xdatcar_segments": list(b.get("aimd_xdatcar_segments") or []),
             }
 
+        bader_results: dict[str, dict[str, Any]] = {}
+        for bid in st["branch_order"]:
+            b = branches.get(bid)
+            if not b or b.get("stage") != "bader":
+                continue
+            ev = b.get("verified_evidence") or b.get("last_evidence") or {}
+            bi = dict(ev.get("bader") or {})
+            bader_results[bid] = {
+                "branch_id": bid, "parent_id": b.get("parent_id"),
+                "status": b.get("status"), "audit_class": b.get("audit_class"),
+                "energy_eV": ev.get("energy_ev"),
+                "has_acf": bool(bi.get("has_acf")),
+                "n_atoms": bi.get("n_atoms", 0),
+                "total_electrons": bi.get("total_electrons"),
+                "vacuum_charge": bi.get("vacuum_charge"),
+                "total_dq_sum": bi.get("total_dq_sum"),
+                "species_stats": bi.get("species_stats") or {},
+                "bader_csv": bi.get("bader_csv"),
+                "bader_json": bi.get("bader_json"),
+            }
+
+        neb_results: dict[str, dict[str, Any]] = {}
+        for bid in st["branch_order"]:
+            b = branches.get(bid)
+            if not b or b.get("stage") != "neb":
+                continue
+            ev = b.get("verified_evidence") or b.get("last_evidence") or {}
+            ni = dict(ev.get("neb") or {})
+            neb_results[bid] = {
+                "branch_id": bid, "status": b.get("status"), "audit_class": b.get("audit_class"),
+                "n_images": int(b.get("neb_images") or ni.get("n_images") or 0),
+                "resumes": int(b.get("ionic_resumes") or 0),
+                "init_energy_eV": ni.get("init_energy_eV"),
+                "final_energy_eV": ni.get("final_energy_eV"),
+                "saddle_image": ni.get("saddle_image"),
+                "saddle_energy_eV": ni.get("saddle_energy_eV"),
+                "forward_barrier_eV": ni.get("forward_barrier_eV"),
+                "reverse_barrier_eV": ni.get("reverse_barrier_eV"),
+                "reaction_energy_eV": ni.get("reaction_energy_eV"),
+                "max_force_eV_A": ni.get("max_force_eV_A"),
+                "images": ni.get("images") or [],
+                "profile_png": ni.get("profile_png"),
+                "profile_txt": ni.get("profile_txt"),
+            }
+
         failed_branches = [bid for bid, b in branches.items() if b.get("status") == "failed_terminal"]
         open_gates = [
             {k: g.get(k) for k in ("gate_id", "kind", "branch_id", "question", "options")}
@@ -1801,7 +2133,9 @@ class Engine:
             "verified_or_reused_count": sum(1 for b in branches.values() if b.get("status") in ("verified", "reused")),
             "failed_branches": failed_branches, "open_gates_count": len(open_gates),
             "open_gates": open_gates, "groups": groups, "equations": equations_out,
-            "dos_results": dos_results, "aimd_results": aimd_results, "rows": rows,
+            "dos_results": dos_results, "aimd_results": aimd_results,
+            "bader_results": bader_results, "neb_results": neb_results,
+            "rows": rows,
             "generated_at": time.time(),
         }
         if write:
@@ -2081,6 +2415,33 @@ def _write_reports(rdir: Path, summary: dict[str, Any], st: dict[str, Any], writ
                 f"| {bid} | {ar.get('ensemble')} | {ar.get('status')}/{ar.get('audit_class')} | "
                 f"{ar.get('completed_steps')}/{ar.get('target_steps')} | {ar.get('resumes')} | "
                 f"{mt} | {len(ar.get('xdatcar_segments') or [])} |"
+            )
+    if summary.get("bader_results"):
+        lines += [
+            "", "## Bader 电荷转移结果（Δq = ZVAL − n_Bader，正为失电子）", "",
+            "| 分支 | 状态 | ACF | 原子数 | ΣΔq(e) | 物种平均净电荷 | CSV |",
+            "|---|---|---|---:|---:|---|---|",
+        ]
+        for bid, br in summary["bader_results"].items():
+            sp_txt = ", ".join(f"{el}: {st_v['mean_dq']:+.3f}" for el, st_v in (br.get("species_stats") or {}).items())
+            dq_s = "" if br.get("total_dq_sum") is None else f"{br['total_dq_sum']:+.4f}"
+            lines.append(
+                f"| {bid} | {br.get('status')}/{br.get('audit_class')} | {'✓' if br.get('has_acf') else '✗'} | "
+                f"{br.get('n_atoms', 0)} | {dq_s} | {sp_txt} | {br.get('bader_csv') or ''} |"
+            )
+    if summary.get("neb_results"):
+        lines += [
+            "", "## 迁移势垒结果（CI-NEB）", "",
+            "| 分支 | 状态 | 图像数 | 续算 | 鞍点 | 正向势垒(eV) | 逆向势垒(eV) | 最大受力(eV/Å) | 剖面图 |",
+            "|---|---|---:|---:|---|---:|---:|---:|---|",
+        ]
+        for bid, nr in summary["neb_results"].items():
+            fb = "" if nr.get("forward_barrier_eV") is None else f"{nr['forward_barrier_eV']:.4f}"
+            rb = "" if nr.get("reverse_barrier_eV") is None else f"{nr['reverse_barrier_eV']:.4f}"
+            mf = "" if nr.get("max_force_eV_A") is None else f"{nr['max_force_eV_A']:.4f}"
+            lines.append(
+                f"| {bid} | {nr.get('status')}/{nr.get('audit_class')} | {nr.get('n_images')} | {nr.get('resumes')} | "
+                f"{nr.get('saddle_image') or ''} | {fb} | {rb} | {mf} | {nr.get('profile_png') or ''} |"
             )
     lines += [
         "", "---",
