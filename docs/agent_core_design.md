@@ -340,5 +340,6 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
    - `run_loop` 在 `human_gate`/`done_with_failures`/`error` 退出时自动在 `wake_event.json` 附带 `anomaly_packets`（每分支 ≤ 2500 字有界合法 JSON），并新增只读 CLI `anomaly-packet` 与 `check-grounding`（覆盖组能量、方程值、DOS 带隙、AIMD 步数/温度的确定性数值接地门禁）；
    - `housekeep.plan_cleanup` 增加 `reused_from` / `outcar_path` 传递引用扫描：任何被保留批次缓存复用的历史来源批次均自动升级为受保护 `kept`，防止清理破坏缓存复用链；
    - `Engine` 全部读/写入口与 CLI 各命令支持可选 `task_id` / `--task` 参数（`run --spec` 自动透传 `st["task_id"]`），确保同项目多任务各自顺序分配 `r001` 时无歧义定位。
-4. **实机闭环验证（`hzw` NaCl DOS + 接地校验 + 缓存清理保护，2026-12-27）**：
-   - 8 原子 NaCl `stage="dos"` 在 `hzw`（Torque / VASP 5.4.4 / 8 核）21.7 s 一次闭环通过：回收真实 `vasprun.xml` + `DOSCAR`，实测直接带隙 **5.1068 eV**（VBM `-0.7316 eV`，CBM `4.3752 eV`，E_F `-0.72447 eV`），自动生成 `tdos.png` 与 `tdos.txt`；`check-grounding --task nacl_dos_smoke --run r001` 通过真实数字并拦截编造带隙；`cleanup --keep-last 1` 自动保护被 `r002` 缓存复用的 `r001`。
+4. **实机闭环验证（`hzw` Torque / VASP 5.4.4，2026-12-27）**：
+   - **NaCl DOS**：8 原子 NaCl `stage="dos"`（8 核）21.7 s 一次闭环通过，回收真实 `vasprun.xml` + `DOSCAR`，实测直接带隙 **5.1068 eV**（VBM `-0.7316 eV`，CBM `4.3752 eV`，E_F `-0.72447 eV`），自动生成 `tdos.png` 与 `tdos.txt`；`check-grounding --task nacl_dos_smoke --run r001` 通过真实数字并拦截编造带隙；`cleanup --keep-last 1` 自动保护被 `r002` 缓存复用的 `r001`。
+   - **NaCl NVT AIMD 与速度连续续算**：8 原子 NaCl 300 K NVT（10 步，8 核）14.4 s 一次闭环通过（`mean_temp_K=297.1 ± 2.66 K`，10 帧 `XDATCAR`）；再以 10 步产物经 `existing_outcar` 触发真实 `RESUME_AIMD` 续算至 20 步（14.0 s，`NSW=10`），`CONTCAR` 53 行（含原子速度与 Nosé-Hoover 热浴块）原样保留，跨作业边界温度 `292→291 K`、守恒哈密顿量 `E=-26.31823→-26.31817 eV` 无热冲击衔接，`xdatcar_segments` 完整记录 2 段轨迹；同时对 `stage="aimd"` 禁用单点 OUTCAR 能量缓存以防跨步数/跨温度误复用。

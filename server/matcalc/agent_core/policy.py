@@ -305,7 +305,7 @@ def decide_next(br: dict[str, Any], contract: ProtocolContract, budgets: dict[st
         if pg:
             return act("ASK_HUMAN", gate=pg[0])
 
-        if br.get("existing_outcar"):
+        if br.get("existing_outcar") and not br.get("existing_outcar_audited"):
             return act("AUDIT_EXISTING")
 
         sub_gid = make_gate_id("submit_approval", bid, contract_hash)

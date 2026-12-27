@@ -371,4 +371,47 @@ def test_C4_same_run_id_across_multiple_tasks_disambiguated_by_task_id(tmp_path,
     ]) == 2
 
 
+def test_B2_aimd_skips_outcar_cache_and_preserves_contcar_velocities_on_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("MATCALC_OUTPUTS_DIR", str(tmp_path))
+    pos = _nacl_poscar()
+    # 先跑 10 步 NVT，验证不会污染后续 20 步 AIMD 缓存
+    eng1 = Engine(backend=SimulatedBackend(energy_table={"md1": -26.5}))
+    st1 = eng1.init_run({
+        "project": "proj_md_cache", "task_id": "t_md", "node": "simnode", "auto_submit": True,
+        "contract": {**_base_contract(), "kpoints_grid": [1, 1, 1], "ismear": 0},
+        "branches": [{"id": "md1", "stage": "aimd", "aimd_steps": 10, "aimd_temp": 300.0, "poscar_text": pos}],
+    })
+    assert eng1.run_loop("proj_md_cache", st1["run_id"], poll_interval=0, task_id="t_md")["reason"] == "done"
+
+    # 往第一段 collected/CONTCAR 写入带原子速度块的真实 VASP5 续算格式，再用 existing_outcar 续算到 20 步
+    led1 = RunLedger("proj_md_cache", st1["run_id"], task_id="t_md")
+    cdir = led1.branch_dir("md1") / "a1" / "collected"
+    vel_block = "\n\n  0.0040 -0.0020 -0.0010\n  0.0003  0.0002 -0.0015\n" + "  0.0001  0.0001  0.0001\n" * 6
+    (cdir / "CONTCAR").write_text(pos.rstrip("\n") + vel_block, encoding="utf-8")
+
+    backend2 = SimulatedBackend(energy_table={"md2": -26.6})
+    eng2 = Engine(backend=backend2)
+    st2 = eng2.init_run({
+        "project": "proj_md_cache", "task_id": "t_md_resume", "node": "simnode", "auto_submit": True,
+        "contract": {**_base_contract(), "kpoints_grid": [1, 1, 1], "ismear": 0},
+        "branches": [{
+            "id": "md2", "stage": "aimd", "aimd_steps": 20, "aimd_temp": 300.0,
+            "poscar_text": pos, "existing_outcar": str(cdir / "OUTCAR"),
+        }],
+    })
+    w2 = eng2.run_loop("proj_md_cache", st2["run_id"], poll_interval=0, task_id="t_md_resume")
+    assert w2["reason"] == "done"
+    assert backend2.actual_sbatch_count == 1  # 未被 10 步缓存误命中，且只补跑剩余 10 步
+    led2 = RunLedger("proj_md_cache", st2["run_id"], task_id="t_md_resume")
+    st2_end = led2.load()
+    br2 = st2_end["branches"]["md2"]
+    assert br2["status"] == "verified"
+    assert br2["aimd_resumes"] == 1
+    assert br2["aimd_completed_steps"] == 20
+    assert len(br2["aimd_xdatcar_segments"]) == 2
+    # a1 的输入 INCAR 为剩余 NSW=10，且 POSCAR 保留了速度续算块
+    assert "NSW = 10" in (led2.branch_dir("md2") / "a1" / "input" / "INCAR").read_text(encoding="utf-8")
+    assert "0.0040 -0.0020 -0.0010" in (led2.branch_dir("md2") / "a1" / "input" / "POSCAR").read_text(encoding="utf-8")
+
+
 

@@ -743,7 +743,17 @@ class Engine:
             st = led.load()
             b = st["branches"][bid]
             contcar_p = Path(b["last_contcar_path"])
-            canon, pos_sha, _, _ = _canonical_poscar_and_meta(poscar_text=contcar_p.read_text(encoding="utf-8", errors="replace"))
+            raw_contcar = contcar_p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            canon, canon_sha, sp_order, _ = _canonical_poscar_and_meta(poscar_text=raw_contcar)
+            # 真实 VASP AIMD 的 CONTCAR 末尾包含原子速度与热浴预测-校正块：只要头行与物种序合法，原样保留实现无热冲击连续续算
+            raw_nonempty = [ln.strip() for ln in raw_contcar.splitlines() if ln.strip()]
+            keep_raw = (
+                len(raw_nonempty) >= 7
+                and raw_nonempty[5].split() == list(sp_order)
+                and len(raw_contcar.splitlines()) > len(canon.splitlines())
+            )
+            resume_poscar = (raw_contcar.rstrip("\n") + "\n") if keep_raw else canon
+            pos_sha = _sha256_bytes(resume_poscar.encode("utf-8")) if keep_raw else canon_sha
             last_aimd = (b.get("last_evidence") or {}).get("aimd") or {}
             seg_steps = int(last_aimd.get("steps_done") or 0)
             seg_xdat = last_aimd.get("xdatcar_path")
@@ -751,7 +761,7 @@ class Engine:
                 bb = s["branches"][bid]
                 if bb.get("status") != "audited":
                     raise _Rollback(False)
-                s["structures"][pos_sha] = canon
+                s["structures"][pos_sha] = resume_poscar
                 bb["input_poscar_sha256"] = pos_sha
                 bb["aimd_resumes"] = int(bb.get("aimd_resumes", 0)) + 1
                 bb["aimd_completed_steps"] = int(bb.get("aimd_completed_steps", 0)) + seg_steps
@@ -760,7 +770,7 @@ class Engine:
                     segs.append(seg_xdat)
                 bb["aimd_xdatcar_segments"] = segs
                 bb["resumed_from_contcar"] = True
-            self._prepare_draft(led, bid, contract, node_cfg, poscar_text=canon, keep_status="inputs_ready")
+            self._prepare_draft(led, bid, contract, node_cfg, poscar_text=resume_poscar, keep_status="inputs_ready")
             return True
 
         if action == "FAN_OUT_STATIC":
@@ -789,6 +799,8 @@ class Engine:
     def _check_cache_hit(self, project: str, b: dict[str, Any],
                          contract: ProtocolContract, ch: str) -> Optional[dict[str, Any]]:
         if not b.get("use_cache", True):
+            return None
+        if b.get("stage") == "aimd":
             return None
         if b.get("stage") == "relax" and b.get("want_static"):
             return None
@@ -823,7 +835,7 @@ class Engine:
 
     def _store_cache_if_eligible(self, st: dict[str, Any], bid: str) -> None:
         b = st["branches"].get(bid)
-        if not b or not b.get("use_cache", True) or not b.get("energy_for_group"):
+        if not b or not b.get("use_cache", True) or not b.get("energy_for_group") or b.get("stage") == "aimd":
             return
         ev = b.get("verified_evidence")
         if not ev or not ev.get("outcar_path"):
@@ -1215,18 +1227,31 @@ class Engine:
                 bb["last_error_codes"] = [f"EXISTING_OUTCAR_NOT_FOUND: {p}"]
             return True
         text = p.read_text(encoding="utf-8", errors="replace")
-        cls, ev, findings = self._audit_text_for_branch(text, "", b, contract, st["node_policy"], st, check_cores=False)
+        osz_p = p.with_name("OSZICAR")
+        xdat_p = p.with_name("XDATCAR")
+        contcar_p = p.with_name("CONTCAR")
+        osz_text = osz_p.read_text(encoding="utf-8", errors="replace") if osz_p.is_file() else ""
+        xdat_text = xdat_p.read_text(encoding="utf-8", errors="replace") if xdat_p.is_file() else ""
+        cls, ev, findings = self._audit_text_for_branch(
+            text, "", b, contract, st["node_policy"], st, check_cores=False,
+            oszicar_text=osz_text, xdatcar_text=xdat_text,
+        )
         ev["outcar_path"] = str(p.resolve())
         ev["outcar_sha256"] = _sha256_file(p)
         ev["existing_file_audit"] = True
+        if b.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict) and xdat_p.is_file():
+            ev["aimd"]["xdatcar_path"] = str(xdat_p.resolve())
         with led.edit() as s:
             bb = s["branches"][bid]
+            bb["existing_outcar_audited"] = True
             bb["status"] = "audited"
             bb["audit_class"] = cls
             bb["last_audit_class"] = cls
             bb["last_evidence"] = ev
             bb["last_error_codes"] = [f.code for f in findings if f.severity == "error"]
             bb["last_findings"] = [f.to_dict() for f in findings[:20]]
+            if contcar_p.is_file() and contcar_p.stat().st_size > 20:
+                bb["last_contcar_path"] = str(contcar_p.resolve())
             if cls == "ok":
                 bb["verified_evidence"] = ev
                 if bb.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict):
