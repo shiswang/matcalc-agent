@@ -77,7 +77,7 @@ except ImportError:  # pragma: no cover
 ALLOWED_SPEC_TOP_KEYS = {
     "project", "run_id", "node", "ppn", "mem_gb", "auto_submit", "use_vasp6",
     "contract", "budgets", "group_modes", "branches", "equations",
-    "task_id", "task", "label", "pinned", "title",
+    "task_id", "task", "label", "pinned", "title", "mlip_preopt", "recipe_meta",
 }
 
 
@@ -113,16 +113,76 @@ def _canonical_poscar_and_meta(poscar_text: Optional[str] = None, poscar_path: O
     first = raw.splitlines()[0] if raw.splitlines() else ""
     if "占位" in first or "placeholder" in first.lower():
         raise ValueError("POSCAR 首行含占位标记，拒绝作为真实计算结构")
-    st = Poscar.from_str(raw).structure
-    try:
-        from ..structures import _to_vasp5_poscar
-    except ImportError:  # pragma: no cover
-        from matcalc.structures import _to_vasp5_poscar
-    canon = _to_vasp5_poscar(st)
+    pos = Poscar.from_str(raw)
+    st = pos.structure
+    sd = pos.selective_dynamics
+    if sd is not None and len(sd) == len(st):
+        # 按 VASP5 元素分组并无损保留每原子的 Selective dynamics (T/F) 标志
+        order: list[str] = []
+        groups: dict[str, list[int]] = {}
+        for idx, site in enumerate(st):
+            el = site.specie.symbol
+            if el not in groups:
+                order.append(el)
+                groups[el] = []
+            groups[el].append(idx)
+        out_lines = [st.composition.reduced_formula, "1.0"]
+        for row in st.lattice.matrix:
+            out_lines.append(" ".join(f"{float(x):.10f}" for x in row))
+        out_lines.append(" ".join(order))
+        out_lines.append(" ".join(str(len(groups[el])) for el in order))
+        out_lines.append("Selective dynamics")
+        out_lines.append("direct")
+        for el in order:
+            for idx in groups[el]:
+                fc = st[idx].frac_coords
+                fl = " ".join("T" if bool(v) else "F" for v in sd[idx])
+                out_lines.append(" ".join(f"{float(x):.10f}" for x in fc) + f" {fl}")
+        canon = "\n".join(out_lines) + "\n"
+    else:
+        try:
+            from ..structures import _to_vasp5_poscar
+        except ImportError:  # pragma: no cover
+            from matcalc.structures import _to_vasp5_poscar
+        canon = _to_vasp5_poscar(st)
     lines = canon.splitlines()
     species_order = lines[5].split()
     counts = [int(x) for x in lines[6].split()]
     return canon, _sha256_bytes(canon.encode("utf-8")), species_order, counts
+
+
+def _normalize_mlip_preopt(raw: Any, label: str = "mlip_preopt") -> Optional[dict[str, Any]]:
+    if not raw:
+        return None
+    try:
+        from .mlip import SUPPORTED_MLIP_ENGINES
+    except ImportError:  # pragma: no cover
+        from matcalc.agent_core.mlip import SUPPORTED_MLIP_ENGINES
+    if raw is True:
+        cfg: dict[str, Any] = {}
+    elif isinstance(raw, dict):
+        cfg = dict(raw)
+    else:
+        raise ValueError(f"{label} 须为 bool 或配置对象，收到 {raw!r}")
+    eng = str(cfg.get("engine") or "mattersim").strip().lower()
+    if eng not in SUPPORTED_MLIP_ENGINES:
+        raise ValueError(f"{label}.engine 不支持 {eng!r}，可选 {list(SUPPORTED_MLIP_ENGINES)}")
+    fmax = float(cfg.get("fmax", 0.03))
+    if not math.isfinite(fmax) or fmax <= 0:
+        raise ValueError(f"{label}.fmax 须为正有限数")
+    steps = int(cfg.get("steps", 300))
+    if steps < 0 or steps > 5000:
+        raise ValueError(f"{label}.steps 须在 0..5000")
+    return {
+        "engine": eng,
+        "model": str(cfg["model"]) if cfg.get("model") else None,
+        "device": str(cfg.get("device") or "auto"),
+        "fmax": fmax,
+        "steps": steps,
+        "relax_cell": bool(cfg.get("relax_cell", False)),
+        "optimizer": str(cfg.get("optimizer") or "FIRE").upper(),
+        "python_exe": str(cfg["python_exe"]) if cfg.get("python_exe") else None,
+    }
 
 
 def _anions_of(species_order: list[str]) -> list[str]:
@@ -144,6 +204,7 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_branches, list) or not raw_branches:
         raise ValueError("spec.branches 须为非空列表")
 
+    top_mlip = _normalize_mlip_preopt(spec.get("mlip_preopt"), "spec.mlip_preopt")
     seen_ids: set[str] = set()
     parsed_branches: list[dict[str, Any]] = []
     structures: dict[str, str] = {}
@@ -214,6 +275,15 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         except Exception as e:  # noqa: BLE001
             errors.append({"code": "POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
             continue
+        raw_b_mlip = rb.get("mlip_preopt")
+        if raw_b_mlip is False:
+            b_mlip = None
+        elif raw_b_mlip is not None:
+            b_mlip = _normalize_mlip_preopt(raw_b_mlip, f"分支 {bid} mlip_preopt")
+        elif top_mlip is not None and stage == "relax" and not is_ref:
+            b_mlip = dict(top_mlip)
+        else:
+            b_mlip = None
         structures[pos_sha] = canon
         parsed_branches.append({
             "id": bid, "group": str(rb.get("group") or "default"),
@@ -227,6 +297,7 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
             "ref_kpoints_grid": ref_kpts,
             "ref_ismear": ref_ismear,
             "ref_sigma": ref_sigma,
+            "mlip_preopt": b_mlip,
             "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
             "species_order": species_order, "counts": counts,
             "existing_outcar": str(rb["existing_outcar"]) if rb.get("existing_outcar") else None,
@@ -334,8 +405,9 @@ def _is_uncertain_submit(msg: str) -> bool:
 
 
 class Engine:
-    def __init__(self, backend: Any = None):
+    def __init__(self, backend: Any = None, mlip_runner: Any = None):
         self.backend = backend if backend is not None else SshBackend()
+        self.mlip_runner = mlip_runner
 
     # ─────────────────── 初始化与只读查询 ───────────────────
 
@@ -936,6 +1008,70 @@ class Engine:
 
         pos_sha_use = b.get("input_poscar_sha256") or b["poscar_sha256"]
         pos_text = poscar_text or st["structures"][pos_sha_use]
+        # 可选提交前 MLIP 预优化（仅首次建稿执行一次，绝不覆盖 CONTCAR 续算或混入 DFT 能量）
+        mlip_cfg = b.get("mlip_preopt")
+        if (
+            not keep_status
+            and not poscar_text
+            and isinstance(mlip_cfg, dict)
+            and not b.get("mlip_preopt_done")
+            and not b.get("existing_outcar")
+            and int(b.get("attempt", 0)) == 0
+        ):
+            try:
+                if self.mlip_runner is not None:
+                    runner = self.mlip_runner
+                else:
+                    try:
+                        from .mlip import relax_structures as runner
+                    except ImportError:  # pragma: no cover
+                        from matcalc.agent_core.mlip import relax_structures as runner
+                batch = runner(
+                    [{"id": bid, "poscar_text": pos_text}],
+                    engine=mlip_cfg["engine"], model=mlip_cfg.get("model"),
+                    device=mlip_cfg.get("device", "auto"),
+                    fmax=float(mlip_cfg.get("fmax", 0.03)),
+                    steps=int(mlip_cfg.get("steps", 300)),
+                    relax_cell=bool(mlip_cfg.get("relax_cell", False)),
+                    optimizer=str(mlip_cfg.get("optimizer", "FIRE")),
+                    python_exe=mlip_cfg.get("python_exe"),
+                )
+                r0 = (batch.get("results") or [{}])[0]
+                meta = {k: v for k, v in r0.items() if k != "poscar_text"}
+                meta["source"] = "mlip_preopt_not_dft"
+                if r0.get("ok") and r0.get("poscar_text"):
+                    canon_m, sha_m, sp_m, _ = _canonical_poscar_and_meta(poscar_text=r0["poscar_text"])
+                    if sp_m == list(b["species_order"]):
+                        pos_text = canon_m
+                        with led.edit() as s:
+                            s["structures"][sha_m] = canon_m
+                            bb = s["branches"][bid]
+                            bb["input_poscar_sha256"] = sha_m
+                            bb["mlip_preopt_done"] = True
+                            bb["mlip_preopt_result"] = meta
+                    else:
+                        meta["ok"] = False
+                        meta["error"] = f"MLIP 输出物种序 {sp_m} 与原结构 {b['species_order']} 不一致，已回退原 POSCAR"
+                        with led.edit() as s:
+                            bb = s["branches"][bid]
+                            bb["mlip_preopt_done"] = True
+                            bb["mlip_preopt_result"] = meta
+                else:
+                    with led.edit() as s:
+                        bb = s["branches"][bid]
+                        bb["mlip_preopt_done"] = True
+                        bb["mlip_preopt_result"] = meta
+            except Exception as e:  # noqa: BLE001 —— MLIP 异常优雅降级，不阻塞 VASP 提交
+                with led.edit() as s:
+                    bb = s["branches"][bid]
+                    bb["mlip_preopt_done"] = True
+                    bb["mlip_preopt_result"] = {
+                        "ok": False, "engine": mlip_cfg.get("engine"),
+                        "source": "mlip_preopt_not_dft", "error": f"{type(e).__name__}: {e}",
+                    }
+            st = led.load()
+            b = st["branches"][bid]
+
         tmp_draft = led.branch_dir(bid) / f"draft.tmp.{os.getpid()}.{int(time.time()*1000)}"
         if tmp_draft.exists():
             shutil.rmtree(tmp_draft)
@@ -1855,6 +1991,7 @@ def _write_reports(rdir: Path, summary: dict[str, Any], st: dict[str, Any], writ
             "job_id": b.get("job_id"), "energy_eV": ev.get("energy_ev"),
             "energy_source": ev.get("energy_source"),
             "outcar_path": ev.get("outcar_path"),
+            "mlip_preopt": b.get("mlip_preopt_result"),
             "updated_at": time.time(),
         }
         try:

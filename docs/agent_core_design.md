@@ -343,3 +343,15 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
 4. **实机闭环验证（`hzw` Torque / VASP 5.4.4，2026-12-27）**：
    - **NaCl DOS**：8 原子 NaCl `stage="dos"`（8 核）21.7 s 一次闭环通过，回收真实 `vasprun.xml` + `DOSCAR`，实测直接带隙 **5.1068 eV**（VBM `-0.7316 eV`，CBM `4.3752 eV`，E_F `-0.72447 eV`），自动生成 `tdos.png` 与 `tdos.txt`；`check-grounding --task nacl_dos_smoke --run r001` 通过真实数字并拦截编造带隙；`cleanup --keep-last 1` 自动保护被 `r002` 缓存复用的 `r001`。
    - **NaCl NVT AIMD 与速度连续续算**：8 原子 NaCl 300 K NVT（10 步，8 核）14.4 s 一次闭环通过（`mean_temp_K=297.1 ± 2.66 K`，10 帧 `XDATCAR`）；再以 10 步产物经 `existing_outcar` 触发真实 `RESUME_AIMD` 续算至 20 步（14.0 s，`NSW=10`），`CONTCAR` 53 行（含原子速度与 Nosé-Hoover 热浴块）原样保留，跨作业边界温度 `292→291 K`、守恒哈密顿量 `E=-26.31823→-26.31817 eV` 无热冲击衔接，`xdatcar_segments` 完整记录 2 段轨迹；同时对 `stage="aimd"` 禁用单点 OUTCAR 能量缓存以防跨步数/跨温度误复用。
+
+---
+
+## 12. 能力扩展：MLIP 预优化/粗筛与科研配方编译器（Phase 1，2026-12-27）
+
+1. **隔离 conda 子进程 MLIP 预优化与 Top-K 粗筛（`mlip.py`）**：
+   - 自动发现本机隔离 conda 环境（`mattersim` 默认、`mace` 可切换、内置 `emt` 离线测试），单次子进程批量加载模型完成全部候选结构弛豫，主 `.venv` 零 `torch` 依赖；
+   - 无损保留 POSCAR 的 `Selective dynamics` 约束（`F F F → FixAtoms`，部分自由度 `→ FixScaled`），按能量排序 + `StructureMatcher` 结构等价去重 + Top-K / 能量窗口筛选；
+   - 支持两种接入形态：独立 CLI `mlip-info` / `mlip-preopt` 与配方编译期粗筛，以及在 VASP `spec.json`（顶层或单分支）设 `mlip_preopt` 实现首次提交前自动预弛豫（异常自动优雅回退原 POSCAR；MLIP 能量标为 `mlip_preopt_not_dft` 绝不混入 DFT 组/方程结算）；同时修复 `_canonical_poscar_and_meta` 保留 slab 的 `Selective dynamics` 标志。
+   - **本机实测**：`mlip-info` 自动识别本机 `mattersim 1.2.1` 与 `mace 0.3.15`；扰动 NaCl 8 原子晶胞经真实 `MatterSimCalculator` 0.56 s 完成 20 步 FIRE 弛豫（`fmax 0.212 → 0.023 eV/Å`，`dE = -0.033 eV`）。
+2. **科研配方编译器（`recipes.py` + CLI `recipe`）**：
+   - 一键编译并经 `validate_spec_dict` 核验 5 类高频配方：`defect_formation`（对称去重不等价位点 + 分子参考态 + `equations` + 可选 MLIP Top-K）、`adsorption_sites`（top/bridge/hollow 位点 + 保留 slab `Selective dynamics` + 分子参考 + 可选 MLIP 预筛）、`dos_band`、`aimd_arrhenius`（含 H 自动选 `POTIM=0.5 fs`）与 `convergence_test`（每点独立物理指纹规格包）。

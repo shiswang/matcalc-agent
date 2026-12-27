@@ -5,8 +5,11 @@
 """
 from .contract import MP_POTCAR_MAP, MP_U_VALUES, ProtocolContract
 from .engine import Engine, SpecValidationError, validate_spec_dict
+from .mlip import mlip_info, relax_structures, screen_candidates
+from .recipes import compile_recipe
 
 __all__ = [
     "ProtocolContract", "MP_POTCAR_MAP", "MP_U_VALUES",
     "Engine", "SpecValidationError", "validate_spec_dict",
+    "mlip_info", "relax_structures", "screen_candidates", "compile_recipe",
 ]

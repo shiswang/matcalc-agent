@@ -205,6 +205,58 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--mode", choices=["trash", "vacuum"], default="trash")
     cl.add_argument("--apply", action="store_true", help="真正执行（不加则只读不改任何文件）")
     cl.add_argument("--remote", action="store_true", help="同时清理远端（会先查调度器确认无活跃作业，mv 到 _trash）")
+
+    mi = sub.add_parser("mlip-info", help="只读检查本机 MLIP 隔离环境（mattersim / mace / emt）是否可用")
+    mi.add_argument("--engine", default="mattersim", choices=["mattersim", "mace", "emt"])
+    mi.add_argument("--python", dest="python_exe", default=None)
+
+    mp = sub.add_parser("mlip-preopt", help="离线 MLIP 预优化或批量 Top-K 粗筛（保留 Selective dynamics）")
+    mp.add_argument("--poscar", action="append", dest="poscars", default=None, help="可多次传入 POSCAR 路径")
+    mp.add_argument("--in-dir", default=None, help="包含多个 *.vasp/POSCAR 的目录")
+    mp.add_argument("--out-dir", default=None, help="输出预优化结构与 screening.json 的目录")
+    mp.add_argument("--engine", default="mattersim", choices=["mattersim", "mace", "emt"])
+    mp.add_argument("--model", default=None)
+    mp.add_argument("--device", default="auto")
+    mp.add_argument("--fmax", type=float, default=0.03)
+    mp.add_argument("--steps", type=int, default=300)
+    mp.add_argument("--relax-cell", action="store_true")
+    mp.add_argument("--top-k", type=int, default=None)
+    mp.add_argument("--energy-window", type=float, default=None)
+    mp.add_argument("--python", dest="python_exe", default=None)
+
+    rc = sub.add_parser("recipe", help="科研配方编译器：高阶意图一键编译为过审 VASP spec.json（可选 MLIP 粗筛）")
+    rc.add_argument("--kind", required=True, choices=["defect_formation", "adsorption_sites", "dos_band", "aimd_arrhenius", "convergence_test"])
+    rc.add_argument("--project", required=True)
+    rc.add_argument("--poscar", required=True, help="母体或 slab 的 POSCAR 文件路径")
+    rc.add_argument("--out", required=True, help="输出 spec.json（或 convergence_test 规格包）路径")
+    rc.add_argument("--task", default=None)
+    rc.add_argument("--run", default=None)
+    rc.add_argument("--node", default="hzw")
+    rc.add_argument("--ppn", type=int, default=16)
+    rc.add_argument("--auto-submit", action="store_true")
+    rc.add_argument("--species", default="O", help="defect_formation: 目标空位/替位元素")
+    rc.add_argument("--substitute-with", default=None, help="defect_formation: 替位掺杂元素")
+    rc.add_argument("--supercell", default=None, help="超胞倍率如 2,2,2")
+    rc.add_argument("--max-sites", type=int, default=None)
+    rc.add_argument("--ref-poscar", default=None, help="defect_formation: 自定义参考态 POSCAR")
+    rc.add_argument("--adsorbate", default="H2O", help="adsorption_sites: 吸附质化学式如 H2O/O/OH/CO/Li/Na")
+    rc.add_argument("--adsorbate-poscar", default=None, help="adsorption_sites: 自定义吸附质 POSCAR")
+    rc.add_argument("--height", type=float, default=2.0, help="adsorption_sites: 初始吸附高度 Å")
+    rc.add_argument("--dos-kgrid", default=None, help="dos_band: 密 k 网格如 6,6,6")
+    rc.add_argument("--nedos", type=int, default=2000)
+    rc.add_argument("--skip-relax", action="store_true")
+    rc.add_argument("--temps", default=None, help="aimd_arrhenius: 温度列表如 600,800,1000,1200")
+    rc.add_argument("--steps", type=int, default=2000, help="aimd_arrhenius: 目标步数")
+    rc.add_argument("--potim", type=float, default=None, help="aimd_arrhenius: 时间步长 fs")
+    rc.add_argument("--ensemble", default="nvt", choices=["nvt", "npt"])
+    rc.add_argument("--encuts", default=None, help="convergence_test: ENCUT 列表如 400,450,500,520,550")
+    rc.add_argument("--kgrids", default=None, help="convergence_test: k 网格列表如 2x2x2,3x3x3,4x4x4")
+    rc.add_argument("--mlip-engine", default=None, choices=["mattersim", "mace", "emt"], help="编译期可选 MLIP 预优化与 Top-K 粗筛")
+    rc.add_argument("--mlip-top-k", type=int, default=None)
+    rc.add_argument("--mlip-fmax", type=float, default=0.03)
+    rc.add_argument("--mlip-steps", type=int, default=200)
+    rc.add_argument("--mlip-python", default=None)
+    rc.add_argument("--branch-mlip-preopt", action="store_true", help="给生成的弛豫分支启用提交前 mlip_preopt")
     return p
 
 
@@ -347,6 +399,137 @@ def main(argv: Optional[list[str]] = None) -> int:
                                 apply_remote=args.remote, backend=backend, mode=args.mode)
             _emit(res)
             return 0
+
+        if args.cmd == "mlip-info":
+            try:
+                from .mlip import mlip_info
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.mlip import mlip_info
+            info = mlip_info(engine=args.engine, python_exe=args.python_exe)
+            _emit(info)
+            return 0 if info.get("ok") else 2
+
+        if args.cmd == "mlip-preopt":
+            try:
+                from .mlip import screen_candidates
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.mlip import screen_candidates
+            items: list[dict[str, Any]] = []
+            for p_str in (args.poscars or []):
+                p = Path(p_str)
+                items.append({"id": p.stem if p.stem != "POSCAR" else p.parent.name,
+                              "poscar_text": p.read_text(encoding="utf-8", errors="replace"), "src_path": str(p)})
+            if args.in_dir:
+                in_d = Path(args.in_dir)
+                for p in sorted(in_d.glob("*.vasp")) + sorted(in_d.glob("POSCAR*")):
+                    if p.is_file():
+                        items.append({"id": p.stem, "poscar_text": p.read_text(encoding="utf-8", errors="replace"), "src_path": str(p)})
+            if not items:
+                _emit({"ok": False, "error": "mlip-preopt 需要至少一个 --poscar 或含结构文件的 --in-dir"})
+                return 2
+            res = screen_candidates(
+                items, engine=args.engine, model=args.model, device=args.device,
+                fmax=args.fmax, steps=args.steps, relax_cell=args.relax_cell,
+                top_k=args.top_k, energy_window_eV=args.energy_window,
+                python_exe=args.python_exe,
+            )
+            written: list[str] = []
+            if args.out_dir:
+                od = Path(args.out_dir)
+                od.mkdir(parents=True, exist_ok=True)
+                for row in res["selected"]:
+                    fp = od / f"{row['id']}.vasp"
+                    fp.write_text(row["poscar_text"], encoding="utf-8", newline="\n")
+                    written.append(str(fp))
+                meta_out = {
+                    k: (
+                        [{rk: rv for rk, rv in x.items() if rk != "poscar_text"} for x in v]
+                        if k in ("selected", "dropped", "ranked") else v
+                    )
+                    for k, v in res.items()
+                }
+                (od / "screening.json").write_text(json.dumps(meta_out, ensure_ascii=False, indent=2), encoding="utf-8")
+            compact = {
+                "ok": res["ok"], "engine": res["engine"], "python_exe": res.get("python_exe"),
+                "notice": res["notice"],
+                "total_candidates": res["total_candidates"], "selected_count": res["selected_count"],
+                "dropped_count": res["dropped_count"], "e_min_eV": res["e_min_eV"],
+                "selected": [{k: v for k, v in x.items() if k != "poscar_text"} for x in res["selected"]],
+                "dropped": [{"id": x["id"], "drop_reason": x.get("drop_reason")} for x in res["dropped"]],
+                "written": written, "elapsed_s": res["elapsed_s"], "error": res.get("error"),
+            }
+            _emit(compact)
+            return 0 if res["ok"] else 2
+
+        if args.cmd == "recipe":
+            try:
+                from .recipes import compile_recipe
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.recipes import compile_recipe
+            sc = [int(x) for x in args.supercell.split(",")] if args.supercell else None
+            kw: dict[str, Any] = {
+                "project": args.project, "node": args.node, "ppn": args.ppn,
+                "task_id": args.task, "auto_submit": args.auto_submit,
+            }
+            if args.kind == "defect_formation":
+                kw.update({
+                    "poscar_path": args.poscar, "species": args.species,
+                    "substitute_with": args.substitute_with, "supercell": sc,
+                    "max_sites": args.max_sites, "ref_poscar_path": args.ref_poscar,
+                    "run_id": args.run, "mlip_engine": args.mlip_engine,
+                    "mlip_top_k": args.mlip_top_k, "mlip_fmax": args.mlip_fmax,
+                    "mlip_steps": args.mlip_steps, "mlip_python": args.mlip_python,
+                    "branch_mlip_preopt": args.branch_mlip_preopt,
+                })
+            elif args.kind == "adsorption_sites":
+                kw.update({
+                    "slab_poscar_path": args.poscar, "adsorbate": args.adsorbate,
+                    "adsorbate_poscar_path": args.adsorbate_poscar, "height_A": args.height,
+                    "max_sites": args.max_sites or 8, "run_id": args.run,
+                    "mlip_engine": args.mlip_engine, "mlip_top_k": args.mlip_top_k,
+                    "mlip_fmax": args.mlip_fmax, "mlip_steps": args.mlip_steps,
+                    "mlip_python": args.mlip_python,
+                })
+            elif args.kind == "dos_band":
+                dk = [int(x) for x in args.dos_kgrid.split(",")] if args.dos_kgrid else None
+                kw.update({
+                    "poscar_path": args.poscar, "dos_kpoints_grid": dk,
+                    "nedos": args.nedos, "skip_relax": args.skip_relax,
+                    "run_id": args.run, "mlip_preopt": args.branch_mlip_preopt,
+                })
+            elif args.kind == "aimd_arrhenius":
+                ts = [float(x) for x in args.temps.split(",")] if args.temps else None
+                kw.update({
+                    "poscar_path": args.poscar, "temps": ts, "steps": args.steps,
+                    "potim": args.potim, "ensemble": args.ensemble,
+                    "supercell": sc, "run_id": args.run,
+                })
+            elif args.kind == "convergence_test":
+                encs = [int(x) for x in args.encuts.split(",")] if args.encuts else None
+                kgs = [[int(n) for n in g.lower().split("x")] for g in args.kgrids.split(",")] if args.kgrids else None
+                kw.update({"poscar_path": args.poscar, "encuts": encs, "kgrids": kgs})
+            compiled = compile_recipe(args.kind, **kw)
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            if args.kind == "convergence_test":
+                out_p.write_text(json.dumps(compiled, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                _emit({
+                    "ok": compiled["ok"], "recipe": "convergence_test", "out": str(out_p.resolve()),
+                    "count": compiled["count"],
+                    "points": [{"tag": x["tag"], "contract_hash": x["contract_hash"], "ok": x["ok"]} for x in compiled["specs"]],
+                })
+            else:
+                out_p.write_text(json.dumps(compiled["spec"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                val = compiled["validation"]
+                _emit({
+                    "ok": compiled["ok"], "recipe": args.kind, "out": str(out_p.resolve()),
+                    "contract_hash": val["contract_hash"],
+                    "branch_count": len(compiled["spec"]["branches"]),
+                    "equation_count": len(compiled["spec"].get("equations") or {}),
+                    "errors": val["errors"], "warnings": val["warnings"],
+                    "mlip_selected": (compiled.get("mlip_screen") or {}).get("selected_count"),
+                })
+            return 0 if compiled["ok"] else 2
 
         _emit({"ok": False, "error": f"未知命令 {args.cmd}"})
         return 2
