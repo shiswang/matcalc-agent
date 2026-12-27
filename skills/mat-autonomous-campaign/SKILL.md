@@ -112,9 +112,13 @@ $env:PYTHONIOENCODING='utf-8'
 - 若用户要求中途停掉某分支或整个 run，用：
   `.\.venv\Scripts\python.exe scripts\agent_core.py abort --project <P> --run <R> --branch <B>`（省略 `--branch` 终止全部未完成分支；会自动对在跑 `job_id` 下发 `scancel`/`qdel`）。
 
-### 5. 手动单步排障与接地校核（可选；同项目多任务均含 `r001` 时可加 `--task <T>` 消歧）
+### 5. 手动单步排障、配方编译、MLIP 粗筛与只读看板（可选；同项目多任务均含 `r001` 时可加 `--task <T>` 消歧）
 
 ```powershell
+.\.venv\Scripts\python.exe scripts\agent_core.py mlip-info --engine mattersim                          # 只读检查本机 MLIP 隔离环境（mattersim/mace）
+.\.venv\Scripts\python.exe scripts\agent_core.py mlip-preopt --in-dir <dir> --out-dir <out> --top-k 5  # 批量预弛豫与 Top-K 去重粗筛
+.\.venv\Scripts\python.exe scripts\agent_core.py recipe --kind defect_formation --project <P> --poscar <POSCAR> --out <spec.json>  # 一键编译过审 spec（支持 defect_formation/adsorption_sites/dos_band/aimd_arrhenius/convergence_test/neb_barrier）
+.\.venv\Scripts\python.exe scripts\agent_core.py dashboard --project <P>                               # 生成离线只读 HTML 看板（含待审批闸门与内联图表）
 .\.venv\Scripts\python.exe scripts\agent_core.py status --project <P> [--task <T>] --run <R>           # 纯本地只读
 .\.venv\Scripts\python.exe scripts\agent_core.py plan --project <P> [--task <T>] --run <R>             # 纯本地只读预览下一动作
 .\.venv\Scripts\python.exe scripts\agent_core.py anomaly-packet --project <P> [--task <T>] --run <R>   # 只读导出有界异常包（wake_event.json 也会自动附带）

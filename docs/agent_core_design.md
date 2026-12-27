@@ -368,3 +368,14 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
    - 编译与校验期调用 `_endpoint_check` 拦截原子数/物种序错位（`NEB_ENDPOINT_MISMATCH`），并强制校验 `ppn % neb_images == 0`（`NEB_PPN_NOT_DIVISIBLE`）；
    - 生成/上传 `00..0{N+1}/POSCAR`（最小镜像线性插值或 IDPP，保留 `Selective dynamics`），`INCAR` 写入 `IBRION=3, IMAGES, SPRING, ICHAIN=0, ISYM=0` 与可选 `LCLIMB=.TRUE.`；
    - `collect_outputs` 回收 `01..0N/{OUTCAR,CONTCAR,OSZICAR}`；`audit_neb_outputs` 逐 image 审计协议/SCF/最大受力，未达 `|EDIFFG|` 时按 `max_ionic_resumes` 有界触发 `RESUME_NEB`（用各 image `CONTCAR` 续算）；自动关联端点分支能量计算正向/逆向势垒与反应能，绘制 `neb_profile.png` + `neb_profile.txt` 并纳入 `check-grounding`。
+
+---
+
+## 14. 宿主集成与只读任务看板（Phase 3，2026-12-27）
+
+1. **自包含离线只读 HTML 看板（`dashboard.py` + CLI `dashboard`）**：
+   - 严格只读扫描 `outputs/<project>/tasks/<task>/runs/<run>/`（兼容 v1 `agent_runs/`），零外部 CDN、零网络依赖；
+   - 一页汇总项目/任务家/运行批次、待审批闸门（附可直接复制执行的 `approve` 命令）、组/方程能量与置信度、DOS/AIMD/Bader/NEB 表、内联 base64 `tdos.png`/`neb_profile.png` 与异常证据包折叠面板，支持前端即时筛选。
+2. **`dsh-plugin` 与 `dsh_bridge.py` 只读接通 AgentCore**：
+   - `dsh_bridge.py` 新增只读 `agent_core_list` / `agent_core_gates` 并在 `list_tasks` 附加 `agent_core_tasks` / `agent_core_open_gates`；
+   - `dsh-plugin/index.js` 严格守住「普通聊天零注入」红线，仅在显式任务/闸门状态查询或已聚焦会话控制词时按需注入只读 AgentCore 进度与待审批闸门命令提示，绝不自动推进或审批，且 MCP 工具契约仍严格锁定 63。

@@ -260,6 +260,11 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--mlip-steps", type=int, default=200)
     rc.add_argument("--mlip-python", default=None)
     rc.add_argument("--branch-mlip-preopt", action="store_true", help="给生成的弛豫分支启用提交前 mlip_preopt")
+
+    db = sub.add_parser("dashboard", help="只读生成自包含离线 HTML 任务看板（不修改任何账本）")
+    db.add_argument("--project", default=None, help="可选，只生成指定项目；缺省汇总全部项目")
+    db.add_argument("--out", default=None, help="可选输出 HTML 路径，默认 outputs/[<project>/]dashboard.html")
+    db.add_argument("--no-embed-images", action="store_true", help="不内联 PNG 图表（更小体积）")
     return p
 
 
@@ -541,6 +546,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "mlip_selected": (compiled.get("mlip_screen") or {}).get("selected_count"),
                 })
             return 0 if compiled["ok"] else 2
+
+        if args.cmd == "dashboard":
+            try:
+                from .dashboard import write_dashboard_html
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.dashboard import write_dashboard_html
+            res = write_dashboard_html(
+                project=args.project, out_path=args.out, embed_images=(not args.no_embed_images),
+            )
+            _emit(res)
+            return 0 if res.get("ok") else 2
 
         _emit({"ok": False, "error": f"未知命令 {args.cmd}"})
         return 2

@@ -42,6 +42,34 @@ def _route_context(request: dict, result: dict) -> dict:
     }
 
 
+def _agent_core_snapshot(project: str | None = None, only_active_or_gated: bool = False) -> dict:
+    """只读读取 AgentCore 任务与待审批闸门（绝不修改账本，失败静默返回空列表）。"""
+    try:
+        try:
+            from .agent_core.dashboard import collect_dashboard_data
+        except ImportError:
+            from matcalc.agent_core.dashboard import collect_dashboard_data
+        snap = collect_dashboard_data(project=project or None, embed_images=False)
+        runs = []
+        for r in snap.get("runs") or []:
+            if only_active_or_gated and not (r.get("open_gates") or r.get("status") in ("running", "paused_gate")):
+                continue
+            runs.append({
+                "project": r["project"], "task_id": r["task_id"], "run_id": r["run_id"],
+                "label": r["label"], "node": r["node"], "status": r["status"],
+                "complete": r["complete"], "simulated": r["simulated"],
+                "branch_counts": r["branch_counts"], "wake_reason": r["wake_reason"],
+                "open_gates": r["open_gates"],
+            })
+        return {
+            "ok": True, "count": len(runs), "runs": runs,
+            "open_gates_count": snap.get("open_gates_count", 0),
+            "open_gates": snap.get("open_gates") or [],
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "count": 0, "runs": [], "open_gates_count": 0, "open_gates": [], "error": str(exc)}
+
+
 def handle(request: dict) -> dict:
     op = request.get("op")
     scope = request.get("workflow_ids")
@@ -84,6 +112,18 @@ def handle(request: dict) -> dict:
         return workflow_events.ack_inbox(session_id or "", request.get("event_id") or "")
     if op == "reconcile":
         return workflow_events.reconcile_once(advance=bool(request.get("advance")))
+    if op == "agent_core_list":
+        return _agent_core_snapshot(
+            project=request.get("project"),
+            only_active_or_gated=bool(request.get("only_active_or_gated", False)),
+        )
+    if op == "agent_core_gates":
+        snap = _agent_core_snapshot(project=request.get("project"), only_active_or_gated=True)
+        return {
+            "ok": snap["ok"],
+            "open_gates_count": snap["open_gates_count"],
+            "open_gates": snap["open_gates"],
+        }
     if op == "list_tasks":
         # UI 任务选择器：结构化只读列表；include_bound 时标注 session 是否已绑定。
         project = request.get("project")
@@ -105,11 +145,14 @@ def handle(request: dict) -> dict:
                 "bound": r["wf_id"] in bound,
             }
             tasks.append(item)
+        ac = _agent_core_snapshot(project=project if project else None, only_active_or_gated=False)
         return {
             "ok": True,
             "session_id": session_id,
             "count": len(tasks),
             "tasks": tasks,
+            "agent_core_tasks": ac["runs"],
+            "agent_core_open_gates": ac["open_gates"],
             "hint": "UI 可按 bound/progress 渲染选择器；选中后 bind + inbox_pull",
         }
     return {"ok": False, "error": "unknown operation"}

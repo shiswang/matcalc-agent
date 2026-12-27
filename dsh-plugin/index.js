@@ -30,8 +30,9 @@ function eventText(data) {
     .map((block) => block.text ?? "").join("\n").trim());
 }
 
-const TASK_FOCUS_RE = /(?:VASP|LAMMPS|workflow|POSCAR|OUTCAR|DOS|PDOS|弛豫|作业|集群|提交|材料|结构)/i;
-const CONTROL_RE = /(?:继续|恢复|接着|推进|跑下去|往下做|(?:查看|查询|列出|显示|看看).*(?:状态|进度|任务|工作流|workflow|作业)|(?:任务|工作流)\s*(?:状态|进度)|wf[_-]?id\s*[:=]?\s*[A-Za-z0-9_.-]+)/i;
+const TASK_FOCUS_RE = /(?:VASP|LAMMPS|workflow|POSCAR|OUTCAR|DOS|PDOS|AIMD|NEB|Bader|AgentCore|弛豫|作业|集群|提交|材料|结构|闸门)/i;
+const CONTROL_RE = /(?:继续|恢复|接着|推进|跑下去|往下做|(?:查看|查询|列出|显示|看看).*(?:状态|进度|任务|工作流|workflow|作业|闸门)|(?:任务|工作流|AgentCore)\s*(?:状态|进度|闸门)|wf[_-]?id\s*[:=]?\s*[A-Za-z0-9_.-]+)/i;
+const EXPLICIT_OVERVIEW_RE = /(?:(?:查看|查询|列出|显示|看看).*(?:状态|进度|任务|工作流|workflow|作业|闸门)|(?:任务|工作流|AgentCore)\s*(?:状态|进度|闸门))/i;
 
 function eventUserText(event) {
   const data = event?.data;
@@ -171,6 +172,39 @@ export async function drainInbox(config, signal, sessionId, wfIds, limit = 5) {
   }
 }
 
+/** 只读查询 AgentCore 活跃任务与待审批闸门（绝不修改 ledger）。 */
+export async function listAgentCoreTasks(config, signal, project, onlyActiveOrGated = false) {
+  try {
+    return await callBridge(config, {
+      op: "agent_core_list",
+      project: project || undefined,
+      only_active_or_gated: Boolean(onlyActiveOrGated),
+    }, signal);
+  } catch {
+    return { ok: false, count: 0, runs: [], open_gates_count: 0, open_gates: [] };
+  }
+}
+
+function formatAgentCoreContext(ac) {
+  const runs = ac?.runs ?? [];
+  const gates = ac?.open_gates ?? [];
+  if (!runs.length && !gates.length) return "";
+  const lines = ["AgentCore 自主计算只读状态（不自动推进；审批需显式调用 scripts/agent_core.py approve）："];
+  for (const r of runs.slice(0, 8)) {
+    const gcnt = (r.open_gates ?? []).length;
+    const tag = gcnt ? `待审批闸门=${gcnt}` : `complete=${r.complete}`;
+    lines.push(`- ${r.project}/${r.task_id ?? "(v1)"}/${r.run_id} [${r.status}] (${tag}, node=${r.node})`);
+  }
+  if (gates.length) {
+    lines.push("待审批闸门详情：");
+    for (const g of gates.slice(0, 5)) {
+      const choices = (g.options ?? []).map((o) => o.choice).join("/");
+      lines.push(`- gate=${g.gate_id} (${g.kind}, 分支 ${g.branch_id}, 可选: ${choices}) → ${g.approve_cmd}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 function contextMessage(text) {
   return createUserMessage({
     content: [{ type: "text", text }],
@@ -209,29 +243,38 @@ export function apply(ctx, config = {}) {
         session_focused: focused,
       }, signal);
       const result = response.result;
-      // 普通消息完全静默：不召回、不注入、不污染当前会话。
-      if (!result || result.action === "pass_through") return decision;
       const contexts = [];
-      if (result.action === "choose" || result.action === "overview") {
-        contexts.push(result.message);
-      } else if (result.action === "selected") {
-        const w = result.workflow;
-        const tool = result.intent === "task_status" ? "workflow_status" : "advance_workflow";
-        contexts.push(`MatCalcAgent 路由：当前会话选择 ${w.project}/${w.wf_id}。按用户意图调用 ${tool}。`);
-        // 持久化 session 焦点，并只向本会话投递该任务的未读后台事件。
-        await bindWorkflow(config, signal, agent.session?.id, w.wf_id, w.project);
-        if (result.intent === "task_continue" || result.intent === "task_status") {
-          const events = await drainInbox(config, signal, agent.session?.id, [w.wf_id], 5);
-          if (events.length) {
-            const lines = events.map((ev) => {
-              const payload = ev.payload && Object.keys(ev.payload).length
-                ? ` ${JSON.stringify(ev.payload).slice(0, 120)}` : "";
-              return `- [${ev.type}] ${ev.wf_id}${payload}`;
-            });
-            contexts.push(
-              `后台事件（本会话已绑定任务，未读 ${events.length} 条，已 ack）：\n${lines.join("\n")}`);
+      // 普通消息完全静默；仅在显式概览/闸门查询或已聚焦会话时附加 AgentCore 只读状态。
+      if (result && result.action !== "pass_through") {
+        if (result.action === "choose" || result.action === "overview") {
+          contexts.push(result.message);
+        } else if (result.action === "selected") {
+          const w = result.workflow;
+          const tool = result.intent === "task_status" ? "workflow_status" : "advance_workflow";
+          contexts.push(`MatCalcAgent 路由：当前会话选择 ${w.project}/${w.wf_id}。按用户意图调用 ${tool}。`);
+          // 持久化 session 焦点，并只向本会话投递该任务的未读后台事件。
+          await bindWorkflow(config, signal, agent.session?.id, w.wf_id, w.project);
+          if (result.intent === "task_continue" || result.intent === "task_status") {
+            const events = await drainInbox(config, signal, agent.session?.id, [w.wf_id], 5);
+            if (events.length) {
+              const lines = events.map((ev) => {
+                const payload = ev.payload && Object.keys(ev.payload).length
+                  ? ` ${JSON.stringify(ev.payload).slice(0, 120)}` : "";
+                return `- [${ev.type}] ${ev.wf_id}${payload}`;
+              });
+              contexts.push(
+                `后台事件（本会话已绑定任务，未读 ${events.length} 条，已 ack）：\n${lines.join("\n")}`);
+            }
           }
         }
+      }
+      const explicitOverview = EXPLICIT_OVERVIEW_RE.test(currentText);
+      if (explicitOverview || focused) {
+        const ac = await listAgentCoreTasks(
+          config, signal, focused ? scope.project : undefined, !explicitOverview,
+        );
+        const acText = formatAgentCoreContext(ac);
+        if (acText) contexts.push(acText);
       }
       if (contexts.length === 0) return decision;
       return {

@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   apply, bindWorkflow, deriveSessionScope, drainInbox,
-  normalizeTransportText, sessionTaskFocused,
+  listAgentCoreTasks, normalizeTransportText, sessionTaskFocused,
 } from "../dsh-plugin/index.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -178,4 +178,57 @@ test("bindWorkflow and drainInbox talk to isolated bridge paths", async () => {
   assert.equal(events[0].wf_id, "wf_demo");
   const after = await drainInbox(config, undefined, "sess-plugin", ["wf_demo"], 5);
   assert.equal(after.length, 0);
+});
+
+function seedAgentCoreGatedRun(config, project, taskId, runId) {
+  const dir = path.join(config.env.MATCALC_OUTPUTS_DIR, project, "tasks", taskId, "runs", runId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "ledger.json"), JSON.stringify({
+    schema_version: 1, dir_layout_version: 2, project, task_id: taskId, run_id: runId,
+    node: "hzw", status: "paused_gate", simulated: false, contract_hash: "abcdef1234567890",
+    branch_order: ["b1"],
+    branches: {
+      b1: { id: "b1", stage: "static", status: "waiting_human", gate_id: "submit_approval:1111" },
+    },
+    gates: {
+      "submit_approval:1111": {
+        gate_id: "submit_approval:1111", kind: "submit_approval", branch_id: "b1",
+        question: "确认提交作业？", options: [{ choice: "approve", label: "批准提交" }, { choice: "abort", label: "放弃" }],
+      },
+    },
+    updated_at: 1798000000,
+  }), "utf8");
+}
+
+test("listAgentCoreTasks reads gated AgentCore runs without mutating ledgers", async () => {
+  const config = isolatedConfig();
+  seedAgentCoreGatedRun(config, "proj_ac", "t_vac", "r001");
+  const ac = await listAgentCoreTasks(config, undefined, "proj_ac", true);
+  assert.equal(ac.ok, true);
+  assert.equal(ac.count, 1);
+  assert.equal(ac.open_gates_count, 1);
+  assert.match(ac.open_gates[0].approve_cmd, /--task t_vac --run r001/);
+});
+
+test("explicit gate query surfaces AgentCore pending gates while normal chat stays silent", async () => {
+  const ctx = fakeContext();
+  const config = isolatedConfig();
+  seedAgentCoreGatedRun(config, "proj_ac", "t_vac", "r001");
+  apply(ctx, config);
+  const handler = ctx.handlers.get("agent/pre-step");
+
+  // 普通话题仍然零注入
+  const orig = decision();
+  const rNormal = await handler({
+    agent: { session: { events: [] } }, messages: [user("u_norm", "帮我写段周报")], step: 1,
+  }, async () => orig);
+  assert.strictEqual(rNormal, orig);
+
+  // 显式查询闸门/任务状态则注入只读 AgentCore 闸门提示
+  const rGate = await handler({
+    agent: { session: { events: [] } }, messages: [user("u_gate", "查看任务闸门状态")], step: 1,
+  }, async () => decision());
+  assert.equal(rGate.messages.length, 2);
+  assert.match(rGate.messages[1].content[0].text, /AgentCore/);
+  assert.match(rGate.messages[1].content[0].text, /submit_approval:1111/);
 });
