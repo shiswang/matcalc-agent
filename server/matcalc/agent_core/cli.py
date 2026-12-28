@@ -172,8 +172,9 @@ def build_parser() -> argparse.ArgumentParser:
     dm = sub.add_parser("demo", help="运行完全离线的端到端仿真闭环演示")
     dm.add_argument("--out-dir", default=None)
 
-    dc = sub.add_parser("doctor", help="只读集群体检：检查 SSH/base64 通道、时钟偏差、VASP、赝势库与调度器")
-    dc.add_argument("--node", required=True, help="clusters.json 中的节点别名，如 bkzhang / master")
+    dc = sub.add_parser("doctor", help="只读集群体检：检查单节点或全部集群 (--all) 的 SSH/base64 通道、时钟、VASP、赝势库与调度器")
+    dc.add_argument("--node", default=None, help="clusters.json 中的节点别名，如 bkzhang / hzw")
+    dc.add_argument("--all", action="store_true", dest="all_nodes", help="一键体检 clusters.json 中配置的全部集群节点")
     dc.add_argument("--use-vasp6", action="store_true", help="按节点 vasp6_exe/vasp6_setup 路径体检")
 
     apkt = sub.add_parser("anomaly-packet", help="只读导出异常/挂起分支的有界 JSON 证据包（供 LLM 归因插座消费）")
@@ -368,6 +369,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
 
         if args.cmd == "doctor":
+            if args.all_nodes:
+                res = SshBackend().doctor_all(use_vasp6=bool(args.use_vasp6))
+                _emit(res)
+                return 0 if res.get("ok") else 2
+            if not args.node:
+                _emit({"ok": False, "error": "doctor 需要指定 --node <节点名> 或 --all"})
+                return 2
             res = SshBackend().doctor(args.node, use_vasp6=bool(args.use_vasp6))
             _emit(res)
             return 0 if res.get("ok") else 2

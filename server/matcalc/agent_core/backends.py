@@ -776,6 +776,59 @@ class SshBackend:
             "checks": checks, "errors": errors, "warnings": warnings,
         }
 
+    def list_configured_nodes(self) -> tuple[list[str], Optional[str]]:
+        """只读列出 clusters.json 中配置的节点别名与默认节点（不返回 host/ssh_key 等敏感连接字段）。"""
+        cfg = _clusters.load_clusters()
+        nodes = sorted((cfg.get("nodes") or {}).keys())
+        return nodes, cfg.get("default_node")
+
+    def doctor_all(self, nodes: Optional[list[str]] = None, use_vasp6: bool = False) -> dict[str, Any]:
+        """只读多集群联合体检：逐节点执行 doctor 并汇总可用、隔离与异常节点及推荐路由。"""
+        try:
+            cfg_nodes, default_node = self.list_configured_nodes()
+        except Exception as e:  # noqa: BLE001
+            return {
+                "ok": False, "any_healthy": False, "default_node": None,
+                "total_nodes": 0, "healthy_nodes": [], "quarantined_ok_nodes": [],
+                "failed_nodes": [], "recommended_node": None, "nodes": {},
+                "error": f"clusters.json 读取失败: {e}",
+            }
+        targets = [str(n) for n in nodes] if nodes else cfg_nodes
+        per_node: dict[str, dict[str, Any]] = {}
+        healthy: list[str] = []
+        quarantined_ok: list[str] = []
+        failed: list[str] = []
+        for n in targets:
+            res = self.doctor(n, use_vasp6=use_vasp6)
+            per_node[n] = res
+            if res.get("ok"):
+                if res.get("quarantined"):
+                    quarantined_ok.append(n)
+                else:
+                    healthy.append(n)
+            else:
+                failed.append(n)
+        rec_node: Optional[str] = None
+        if default_node and default_node in healthy:
+            rec_node = default_node
+        elif healthy:
+            rec_node = healthy[0]
+        elif default_node and default_node in quarantined_ok:
+            rec_node = default_node
+        elif quarantined_ok:
+            rec_node = quarantined_ok[0]
+        return {
+            "ok": (len(failed) == 0 and (len(healthy) + len(quarantined_ok)) > 0),
+            "any_healthy": (len(healthy) + len(quarantined_ok)) > 0,
+            "default_node": default_node,
+            "total_nodes": len(targets),
+            "healthy_nodes": healthy,
+            "quarantined_ok_nodes": quarantined_ok,
+            "failed_nodes": failed,
+            "recommended_node": rec_node,
+            "nodes": per_node,
+        }
+
 
 # ═══════════════════════ 离线仿真后端 ═══════════════════════
 
@@ -792,15 +845,21 @@ class SimulatedBackend:
                  behaviors: Optional[dict[str, Any]] = None,
                  energy_table: Optional[dict[str, Any]] = None,
                  potcar_mode: str = "local_upload",
-                 timeout_once_dirs: Optional[set[str]] = None):
+                 timeout_once_dirs: Optional[set[str]] = None,
+                 node_cfgs: Optional[dict[str, dict[str, Any]]] = None,
+                 potcar_modes: Optional[dict[str, str]] = None):
         self._node_cfg = node_cfg or {
             "scheduler": "slurm", "queue": "simq", "max_ppn": 48,
             "vasp_exe": "vasp_std", "vasp_setup": "module load vasp",
             "workroot": "/sim/home", "notes": [],
         }
+        self._node_cfgs: dict[str, dict[str, Any]] = {
+            k: dict(v) for k, v in (node_cfgs or {}).items()
+        }
         self.behaviors = behaviors or {}
         self.energy_table = energy_table or {}
         self._potcar_mode = potcar_mode
+        self._potcar_modes: dict[str, str] = dict(potcar_modes or {})
         self.remote_fs: dict[str, dict[str, bytes]] = {}
         self.jobs: dict[str, dict[str, Any]] = {}
         self.jobs_by_dir: dict[str, str] = {}
@@ -808,8 +867,13 @@ class SimulatedBackend:
         self.actual_sbatch_count = 0
         self.poll_calls = 0
         self.cancel_calls = 0
+        self.submissions_by_node: dict[str, list[str]] = {}
+        self.polls_by_node: dict[str, int] = {}
+        self.cancels_by_node: dict[str, list[str]] = {}
         self.trashed_remote_dirs: list[str] = []
         self.vacuumed_remote_dirs: list[str] = []
+        self.trashed_by_node: dict[str, list[str]] = {}
+        self.vacuumed_by_node: dict[str, list[str]] = {}
         self._seq = 0
         self.timeout_once_dirs = set(timeout_once_dirs or set())
         self.timeout_seen: set[str] = set()
@@ -821,9 +885,18 @@ class SimulatedBackend:
         return _job_script_name(node_cfg)
 
     def node_cfg(self, node_name: str) -> dict[str, Any]:
+        if node_name in self._node_cfgs:
+            base = dict(self._node_cfg)
+            base.update(self._node_cfgs[node_name])
+            return base
         return dict(self._node_cfg)
 
     def potcar_mode(self, node_name: str) -> str:
+        if node_name in self._potcar_modes:
+            return self._potcar_modes[node_name]
+        cfg = self._node_cfgs.get(node_name)
+        if cfg and cfg.get("potcar_mode"):
+            return str(cfg["potcar_mode"])
         return self._potcar_mode
 
     def ensure_local_potcar(self, input_dir: os.PathLike | str,
@@ -872,36 +945,40 @@ class SimulatedBackend:
             self.timeout_seen.add(remote_attempt_dir)
             self._seq += 1
             jid = f"{10000 + self._seq}.sim"
-            self._register_job(jid, remote_attempt_dir, job_name, script_name, meta or {})
+            self._register_job(jid, node_name, remote_attempt_dir, job_name, script_name, meta or {})
             rfs[".job_id"] = (jid + "\n").encode("utf-8")
+            self.submissions_by_node.setdefault(node_name, []).append(str((meta or {}).get("branch_id", "unknown")))
             return False, "SUBMIT_TIMEOUT_124: simulated dropped response after sbatch accepted"
 
         self._seq += 1
         jid = f"{10000 + self._seq}.sim"
-        self._register_job(jid, remote_attempt_dir, job_name, script_name, meta or {})
+        self._register_job(jid, node_name, remote_attempt_dir, job_name, script_name, meta or {})
         rfs[".job_id"] = (jid + "\n").encode("utf-8")
         self.actual_sbatch_count += 1
+        self.submissions_by_node.setdefault(node_name, []).append(str((meta or {}).get("branch_id", "unknown")))
         return True, jid
 
-    def _register_job(self, jid: str, remote_dir: str, job_name: str, script_name: str,
+    def _register_job(self, jid: str, node_name: str, remote_dir: str, job_name: str, script_name: str,
                       meta: dict[str, Any]) -> None:
         self.jobs[jid] = {
-            "job_id": jid, "job_name": job_name, "remote_dir": remote_dir,
+            "job_id": jid, "node": node_name, "job_name": job_name, "remote_dir": remote_dir,
             "branch_id": meta.get("branch_id", "unknown"), "stage": meta.get("stage", "relax"),
             "attempt": int(meta.get("attempt", 1)), "ppn": int(meta.get("ppn", 16)),
             "contract_dict": meta.get("contract") or ProtocolContract().to_dict(),
             "polls": 0, "script_name": script_name,
         }
+        self.jobs_by_dir[f"{node_name}:{remote_dir}"] = jid
         self.jobs_by_dir[remote_dir] = jid
 
     def poll_jobs(self, node_name: str, items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         self.poll_calls += 1
+        self.polls_by_node[node_name] = self.polls_by_node.get(node_name, 0) + 1
         out: dict[str, dict[str, Any]] = {}
         for it in items:
             bid = it["branch_id"]
             jid = str(it.get("job_id", ""))
             job = self.jobs.get(jid)
-            if not job:
+            if not job or (job.get("node") and job["node"] != node_name):
                 out[bid] = {"state": "MISSING", "active": False, "done": False, "failed": True, "exit_code": "1:0"}
                 continue
             job["polls"] += 1
@@ -927,10 +1004,12 @@ class SimulatedBackend:
         target = Path(local_collected_dir)
         if target.exists():
             return False, f"目标回收目录已存在: {target}"
-        jid = self.jobs_by_dir.get(remote_dir)
+        jid = self.jobs_by_dir.get(f"{node_name}:{remote_dir}") or self.jobs_by_dir.get(remote_dir)
         if not jid:
-            return False, f"仿真远端目录无作业: {remote_dir}"
+            return False, f"仿真远端目录无作业: {node_name}:{remote_dir}"
         job = self.jobs[jid]
+        if job.get("node") and job["node"] != node_name:
+            return False, f"节点不匹配: 作业位于 {job['node']}，请求从 {node_name} 回收"
         rfs = self.remote_fs[remote_dir]
         outcar_text = _synth_outcar(job, rfs, self.energy_table, self.behaviors)
         staging = target.with_name(f"{target.name}.part.{uuid.uuid4().hex[:8]}")
@@ -1093,12 +1172,15 @@ class SimulatedBackend:
     def cancel_jobs(self, node_name: str, job_ids: list[str]) -> tuple[bool, str]:
         self.cancel_calls += 1
         for jid in job_ids or []:
-            if str(jid) in self.jobs:
-                self.jobs[str(jid)]["cancelled"] = True
+            self.cancels_by_node.setdefault(node_name, []).append(str(jid))
+            job = self.jobs.get(str(jid))
+            if job and (not job.get("node") or job["node"] == node_name):
+                job["cancelled"] = True
         return True, "simulated cancelled"
 
     def trash_remote_run(self, node_name: str, remote_run_dir: str) -> tuple[bool, str]:
         self.trashed_remote_dirs.append(remote_run_dir)
+        self.trashed_by_node.setdefault(node_name, []).append(remote_run_dir)
         prefix = remote_run_dir.rstrip("/") + "/"
         for k in list(self.remote_fs.keys()):
             if k.startswith(prefix):
@@ -1107,6 +1189,7 @@ class SimulatedBackend:
 
     def vacuum_remote_run(self, node_name: str, remote_run_dir: str) -> tuple[bool, str]:
         self.vacuumed_remote_dirs.append(remote_run_dir)
+        self.vacuumed_by_node.setdefault(node_name, []).append(remote_run_dir)
         prefix = remote_run_dir.rstrip("/") + "/"
         for dkey, fmap in list(self.remote_fs.items()):
             if dkey.startswith(prefix):

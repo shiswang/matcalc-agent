@@ -296,13 +296,23 @@ def plan_cleanup(project: str, task_id: Optional[str] = None, keep_last: int = 3
     }
 
 
-def _remote_run_root_from_ledger(st: dict[str, Any], project: str, run_id: str,
-                                task_id: Optional[str]) -> Optional[str]:
-    for b in (st.get("branches") or {}).values():
+def _remote_run_roots_by_node(st: dict[str, Any]) -> dict[str, tuple[str, list[dict[str, Any]]]]:
+    """按实际执跑节点分组提取 (remote_run_root, poll_items)，兼容单 run 跨多集群路由。"""
+    default_node = str(st.get("node") or "master")
+    by_node: dict[str, list[dict[str, Any]]] = {}
+    roots: dict[str, str] = {}
+    for bid, b in (st.get("branches") or {}).items():
         rd = b.get("remote_dir")
-        if rd and "/work/" in str(rd):
-            return str(rd).rsplit("/work/", 1)[0]
-    return None
+        if not rd:
+            continue
+        b_node = str(b.get("node") or default_node)
+        by_node.setdefault(b_node, []).append({
+            "branch_id": b.get("id", bid), "job_id": b.get("job_id"),
+            "remote_dir": rd, "submitted_ts": b.get("submitted_ts"),
+        })
+        if b_node not in roots and "/work/" in str(rd):
+            roots[b_node] = str(rd).rsplit("/work/", 1)[0]
+    return {n: (roots[n], items) for n, items in by_node.items() if n in roots}
 
 
 def apply_cleanup(project: str, plan: dict[str, Any], apply_local: bool = True,
@@ -348,48 +358,54 @@ def apply_cleanup(project: str, plan: dict[str, Any], apply_local: bool = True,
             result["local_skipped"].append({"run_id": rid, "reason": "执行前复核发现 pinned 或未终结分支"})
             continue
 
-        # 远端处理（若要求）：先实时查调度器队列，在跑则本地也一起保护不动
-        remote_root = _remote_run_root_from_ledger(st, project, rid, tid)
-        node_name = st.get("node") or "master"
+        # 远端处理（若要求）：按分支实际执跑节点逐集群实时查队列，任一节点仍在跑则本地与远端一并保护不动
+        remote_groups = _remote_run_roots_by_node(st)
         remote_done_ok = True
-        if apply_remote and backend is not None and remote_root:
-            items = [
-                {"branch_id": b.get("id", bid), "job_id": b.get("job_id"),
-                 "remote_dir": b.get("remote_dir"), "submitted_ts": b.get("submitted_ts")}
-                for bid, b in branches.items() if b.get("remote_dir")
-            ]
-            try:
-                pres = backend.poll_jobs(node_name, items) if items else {}
-            except Exception as e:  # noqa: BLE001
-                pres = None
-                poll_err = str(e)
-            if pres is None:
-                result["remote_skipped"].append({"run_id": rid, "reason": f"队列查询失败，保守不动远端与本地: {poll_err}"})
-                result["local_skipped"].append({"run_id": rid, "reason": "远端状态未能核实，本地一并保留"})
+        if apply_remote and backend is not None and remote_groups:
+            abort_this_run = False
+            for n_name, (_rroot, items) in sorted(remote_groups.items()):
+                try:
+                    pres = backend.poll_jobs(n_name, items) if items else {}
+                    poll_err = ""
+                except Exception as e:  # noqa: BLE001
+                    pres = None
+                    poll_err = str(e)
+                if pres is None:
+                    result["remote_skipped"].append({"run_id": rid, "node": n_name, "reason": f"队列查询失败，保守不动远端与本地: {poll_err}"})
+                    result["local_skipped"].append({"run_id": rid, "reason": f"节点 {n_name} 远端状态未能核实，本地一并保留"})
+                    abort_this_run = True
+                    break
+                active_hits = [bid for bid, pr in pres.items() if (pr or {}).get("active")]
+                if active_hits:
+                    result["remote_skipped"].append({
+                        "run_id": rid, "node": n_name,
+                        "reason": f"节点 {n_name} 调度器显示仍有活跃作业（分支 {active_hits}），远端绝不清除",
+                    })
+                    result["local_skipped"].append({"run_id": rid, "reason": "远端作业仍在跑，本地账本一并保留以便追踪"})
+                    abort_this_run = True
+                    break
+            if abort_this_run:
                 continue
-            active_hits = [bid for bid, pr in pres.items() if (pr or {}).get("active")]
-            if active_hits:
-                result["remote_skipped"].append({
-                    "run_id": rid, "reason": f"调度器显示仍有活跃作业（分支 {active_hits}），远端绝不清除",
-                })
-                result["local_skipped"].append({"run_id": rid, "reason": "远端作业仍在跑，本地账本一并保留以便追踪"})
-                continue
-            try:
-                if mode == "vacuum" and hasattr(backend, "vacuum_remote_run"):
-                    ok_r, msg_r = backend.vacuum_remote_run(node_name, remote_root)
-                    if ok_r:
-                        result["remote_vacuumed"].append(rid)
-                elif hasattr(backend, "trash_remote_run"):
-                    ok_r, msg_r = backend.trash_remote_run(node_name, remote_root)
-                    if ok_r:
-                        result["remote_trashed"].append(rid)
+            all_nodes_ok = True
+            for n_name, (remote_root, _items) in sorted(remote_groups.items()):
+                try:
+                    if mode == "vacuum" and hasattr(backend, "vacuum_remote_run"):
+                        ok_r, msg_r = backend.vacuum_remote_run(n_name, remote_root)
+                    elif hasattr(backend, "trash_remote_run"):
+                        ok_r, msg_r = backend.trash_remote_run(n_name, remote_root)
+                    else:
+                        ok_r, msg_r = False, "backend 未实现远端清理接口"
+                except Exception as e:  # noqa: BLE001
+                    ok_r, msg_r = False, str(e)
+                if not ok_r:
+                    result["remote_skipped"].append({"run_id": rid, "node": n_name, "reason": f"远端清理失败，本地也保留: {msg_r}"})
+                    all_nodes_ok = False
+                    remote_done_ok = False
+            if all_nodes_ok:
+                if mode == "vacuum":
+                    result["remote_vacuumed"].append(rid)
                 else:
-                    ok_r, msg_r = False, "backend 未实现远端清理接口"
-            except Exception as e:  # noqa: BLE001
-                ok_r, msg_r = False, str(e)
-            if not ok_r:
-                result["remote_skipped"].append({"run_id": rid, "reason": f"远端清理失败，本地也保留: {msg_r}"})
-                remote_done_ok = False
+                    result["remote_trashed"].append(rid)
 
         if not remote_done_ok:
             continue

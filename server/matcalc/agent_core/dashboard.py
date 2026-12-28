@@ -57,12 +57,17 @@ def _summarize_run_dir(project: str, task_id: Optional[str], run_id: str, rdir: 
     branches = led.get("branches") or {}
     counts: dict[str, int] = {}
     stages: set[str] = set()
+    nodes_set: set[str] = set()
+    if led.get("node"):
+        nodes_set.add(str(led["node"]))
     mlip_used = 0
     for b in branches.values():
         s = str(b.get("status") or "?")
         counts[s] = counts.get(s, 0) + 1
         if b.get("stage"):
             stages.add(str(b["stage"]))
+        if b.get("node"):
+            nodes_set.add(str(b["node"]))
         if b.get("mlip_preopt_result"):
             mlip_used += 1
 
@@ -121,7 +126,8 @@ def _summarize_run_dir(project: str, task_id: Optional[str], run_id: str, rdir: 
         "run_id": run_id,
         "layout": f"v{layout_ver}",
         "label": led.get("run_label") or "",
-        "node": led.get("node") or "",
+        "node": "+".join(sorted(nodes_set)) if len(nodes_set) > 1 else (led.get("node") or ""),
+        "nodes": sorted(nodes_set),
         "status": led.get("status") or "unknown",
         "simulated": bool(led.get("simulated")),
         "complete": bool(summ.get("complete", False)),

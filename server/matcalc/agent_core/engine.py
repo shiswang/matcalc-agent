@@ -412,10 +412,15 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         else:
             b_mlip = None
 
+        b_node = safe_component(str(rb["node"]).strip(), "node") if rb.get("node") else None
+        b_ppn = max(1, int(rb["ppn"])) if rb.get("ppn") is not None else None
+        b_v6 = bool(rb["use_vasp6"]) if "use_vasp6" in rb and rb["use_vasp6"] is not None else None
+
         pre_by_id[bid] = {
             "raw": rb,
             "meta": {
                 "id": bid, "group": str(rb.get("group") or "default"),
+                "node": b_node, "ppn": b_ppn, "use_vasp6": b_v6,
                 "stage": stage, "want_static": want_static,
                 "want_dos": want_dos, "dos_kpoints_grid": dos_kpts, "nedos": nedos,
                 "want_bader": want_bader,
@@ -514,7 +519,7 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
                 errors.append({"code": "NEB_ENDPOINT_MISMATCH", "severity": "error", "message": e_msg, "branch_id": bid})
             for w_msg in ep_warns:
                 warnings.append({"code": "NEB_ENDPOINT_WARN", "severity": "warn", "message": w_msg, "branch_id": bid})
-            ppn_spec = max(1, int(spec.get("ppn", 16)))
+            ppn_spec = int(meta["ppn"]) if meta.get("ppn") is not None else max(1, int(spec.get("ppn", 16)))
             neb_images = meta["neb_images"]
             if neb_images and (ppn_spec % neb_images != 0):
                 errors.append({
@@ -654,6 +659,61 @@ class Engine:
         self.backend = backend if backend is not None else SshBackend()
         self.mlip_runner = mlip_runner
 
+    @staticmethod
+    def _branch_node(st: dict[str, Any], b: dict[str, Any]) -> str:
+        return str(b.get("node") or st.get("node") or "master")
+
+    @staticmethod
+    def _branch_ppn(st: dict[str, Any], b: dict[str, Any]) -> int:
+        return max(1, int(b["ppn"])) if b.get("ppn") is not None else max(1, int(st.get("ppn", 16)))
+
+    @staticmethod
+    def _branch_use_vasp6(st: dict[str, Any], b: dict[str, Any], node_cfg: dict[str, Any]) -> bool:
+        if b.get("use_vasp6") is not None:
+            return bool(b["use_vasp6"])
+        if st.get("use_vasp6_explicit"):
+            return bool(st.get("use_vasp6", False))
+        return bool(node_cfg.get("default_use_vasp6", st.get("use_vasp6", False)))
+
+    def _node_cfg_safe(self, node_name: str) -> dict[str, Any]:
+        try:
+            return dict(self.backend.node_cfg(node_name))
+        except Exception:  # noqa: BLE001
+            return {"scheduler": "slurm", "max_ppn": 64}
+
+    @staticmethod
+    def _node_policy_of(cfg: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "scheduler": str(cfg.get("scheduler", "slurm")),
+            "max_ppn": int(cfg.get("max_ppn", 64)),
+            "vasp_quarantined": (
+                bool(cfg["vasp_quarantined"])
+                if "vasp_quarantined" in cfg and cfg["vasp_quarantined"] is not None
+                else None
+            ),
+        }
+
+    def _effective_active_for_node(self, st: dict[str, Any], node_name: str) -> int:
+        """折算全局与单节点并发额度（支持 budgets.max_parallel_per_node = int 或 {node: int}）。"""
+        global_active = 0
+        node_active = 0
+        for x in (st.get("branches") or {}).values():
+            if x.get("status") in ("submitted", "running"):
+                global_active += 1
+                if self._branch_node(st, x) == node_name:
+                    node_active += 1
+        budgets = st.get("budgets") or {}
+        global_max = int(budgets.get("max_parallel_jobs", 16))
+        per_node = budgets.get("max_parallel_per_node")
+        node_max = global_max
+        if isinstance(per_node, dict) and node_name in per_node:
+            node_max = int(per_node[node_name])
+        elif isinstance(per_node, int):
+            node_max = int(per_node)
+        if node_active >= node_max:
+            return max(global_active, global_max)
+        return global_active
+
     # ─────────────────── 初始化与只读查询 ───────────────────
 
     def init_run(self, spec: dict[str, Any]) -> dict[str, Any]:
@@ -664,11 +724,12 @@ class Engine:
         budgets, contract, contract_hash = v["budgets"], v["contract"], v["contract_hash"]
         norm_branches, structures, init_warnings = v["norm_branches"], v["structures"], v["warnings"]
 
-        try:
-            node_cfg = self.backend.node_cfg(node)
-        except Exception:  # noqa: BLE001
-            node_cfg = {"scheduler": "slurm", "max_ppn": 64}
-        use_vasp6 = bool(v["use_vasp6"]) if v["use_vasp6"] is not None else bool(node_cfg.get("default_use_vasp6", False))
+        distinct_nodes = sorted({nb.get("node") or node for nb in norm_branches} | {node})
+        node_cfgs_map = {n: self._node_cfg_safe(n) for n in distinct_nodes}
+        node_cfg = node_cfgs_map[node]
+        node_policies = {n: self._node_policy_of(cfg) for n, cfg in node_cfgs_map.items()}
+        use_vasp6_explicit = v["use_vasp6"] is not None
+        use_vasp6 = bool(v["use_vasp6"]) if use_vasp6_explicit else bool(node_cfg.get("default_use_vasp6", False))
 
         # spec_hash 纳入完整 contract.to_dict()（即使只改求解器 NELM 或 use_vasp6 也不能静默复用旧 run_id）
         canon_spec_for_hash = {
@@ -685,11 +746,7 @@ class Engine:
         default_task = groups_present[0] if (len(groups_present) == 1 and groups_present[0] != "default") else project
         task_id = v["task_id"] or default_task
         explicit_rid = spec.get("run_id")
-        node_policy = {
-            "scheduler": str(node_cfg.get("scheduler", "slurm")),
-            "max_ppn": int(node_cfg.get("max_ppn", 64)),
-            "vasp_quarantined": (bool(node_cfg["vasp_quarantined"]) if "vasp_quarantined" in node_cfg and node_cfg["vasp_quarantined"] is not None else None),
-        }
+        node_policy = node_policies[node]
 
         b_map: dict[str, Any] = {}
         b_order: list[str] = []
@@ -731,16 +788,18 @@ class Engine:
             "task_id": task_id, "run_label": v["label"], "pinned": v["pinned"],
             "node": node, "ppn": ppn, "mem_gb": mem_gb,
             "auto_submit": v["auto_submit"], "use_vasp6": use_vasp6,
+            "use_vasp6_explicit": use_vasp6_explicit,
             "budgets": budgets, "group_modes": v["group_modes"], "equations": v["equations"],
             "contract": contract.to_dict(), "contract_hash": contract_hash,
-            "spec_hash": spec_hash, "node_policy": node_policy,
+            "spec_hash": spec_hash, "node_policy": node_policy, "node_policies": node_policies,
             "status": "running", "branches": b_map, "branch_order": b_order,
             "structures": structures, "gates": {}, "receipts": [],
             "init_warnings": init_warnings,
             "simulated": bool(getattr(self.backend, "is_simulated", False)),
         }
         created = led.create(initial)
-        self._sync_remote_task_pointer(node, project, task_id, run_id, None)
+        for n_sync in distinct_nodes:
+            self._sync_remote_task_pointer(n_sync, project, task_id, run_id, None)
         return created
 
     def _sync_remote_task_pointer(self, node_name: str, project: str, task_id: Optional[str],
@@ -773,6 +832,7 @@ class Engine:
             ev = b.get("verified_evidence") or b.get("last_evidence") or {}
             b_rows.append({
                 "id": bid, "status": s, "stage": b.get("stage"), "group": b.get("group"),
+                "node": self._branch_node(st, b),
                 "job_id": b.get("job_id"), "attempt": b.get("attempt"),
                 "audit_class": b.get("audit_class"), "gate_id": b.get("gate_id"),
                 "energy_eV": ev.get("energy_ev"),
@@ -783,8 +843,10 @@ class Engine:
             if b.get("status") == "waiting_human" and b.get("gate_id")
         ]
         terminal = all(b.get("status") in ("verified", "reused", "failed_terminal") for b in st["branches"].values())
+        nodes_used = sorted({self._branch_node(st, b) for b in st["branches"].values()} | {st["node"]})
         return {
             "ok": True, "project": project, "task_id": st.get("task_id"), "run_id": run_id, "status": st.get("status"),
+            "node": st.get("node"), "nodes": nodes_used,
             "simulated": st.get("simulated"), "contract_hash": st.get("contract_hash"),
             "revision": st.get("revision"), "branch_counts": counts, "branches": b_rows,
             "open_gates": open_gates, "is_terminal": terminal,
@@ -797,16 +859,19 @@ class Engine:
         st = led.load()
         contract = ProtocolContract.from_dict(st["contract"])
         ch = contract.physics_fingerprint()
-        node_policy = st.get("node_policy") or {"scheduler": "slurm", "max_ppn": 64}
-        active_jobs = sum(1 for b in st["branches"].values() if b.get("status") in ("submitted", "running"))
+        default_policy = st.get("node_policy") or {"scheduler": "slurm", "max_ppn": 64}
+        node_policies = st.get("node_policies") or {}
         actions = []
         for bid in st["branch_order"]:
             b = st["branches"][bid]
+            b_node = self._branch_node(st, b)
+            b_policy = node_policies.get(b_node) or (default_policy if b_node == st.get("node") else {"scheduler": "slurm", "max_ppn": 64})
+            eff_active = self._effective_active_for_node(st, b_node)
             dep_st, dep_tgt = _eval_branch_deps(st, b)
             dec = decide_next(b, contract, st["budgets"], st["gates"], st["auto_submit"],
-                              ch, st["node"], node_policy, active_jobs,
+                              ch, b_node, b_policy, eff_active,
                               dep_status=dep_st, dep_target=dep_tgt)
-            actions.append({"branch_id": bid, "action": dec["action"], "status": b.get("status"),
+            actions.append({"branch_id": bid, "node": b_node, "action": dec["action"], "status": b.get("status"),
                             "detail": {k: v for k, v in dec.items() if k not in ("branch_id", "action", "gate", "overrides")}})
         return {"ok": True, "project": project, "run_id": run_id, "contract_hash": ch, "branch_actions": actions}
 
@@ -828,12 +893,13 @@ class Engine:
         st0 = led.load()
         contract = ProtocolContract.from_dict(st0["contract"])
         ch = ProtocolContract.from_dict(st0["contract"]).physics_fingerprint()
-        node_cfg = self.backend.node_cfg(st0["node"])
-        node_policy = {
-            "scheduler": node_cfg.get("scheduler", "slurm"),
-            "max_ppn": node_cfg.get("max_ppn", 64),
-            "vasp_quarantined": (bool(node_cfg["vasp_quarantined"]) if "vasp_quarantined" in node_cfg and node_cfg["vasp_quarantined"] is not None else None),
-        }
+        node_cfg_cache: dict[str, dict[str, Any]] = {}
+
+        def _cfg_for(n_name: str) -> dict[str, Any]:
+            if n_name not in node_cfg_cache:
+                node_cfg_cache[n_name] = self._node_cfg_safe(n_name)
+            return node_cfg_cache[n_name]
+
         transitions: list[dict[str, Any]] = []
         total_steps = 0
         any_progress = False
@@ -897,16 +963,19 @@ class Engine:
                     if not b_now:
                         break
                     sig_before = _branch_sig(b_now)
-                    active_jobs = sum(1 for x in st_now["branches"].values() if x.get("status") in ("submitted", "running"))
+                    b_node = self._branch_node(st_now, b_now)
+                    b_node_cfg = _cfg_for(b_node)
+                    b_node_policy = self._node_policy_of(b_node_cfg)
+                    eff_active = self._effective_active_for_node(st_now, b_node)
                     dep_st, dep_tgt = _eval_branch_deps(st_now, b_now)
                     dec = decide_next(b_now, contract, st_now["budgets"], st_now["gates"], st_now["auto_submit"],
-                                      ch, st_now["node"], node_policy, active_jobs,
+                                      ch, b_node, b_node_policy, eff_active,
                                       dep_status=dep_st, dep_target=dep_tgt)
                     action = dec["action"]
                     if action in ("NOOP", "WAIT_GATE", "WAIT_CAPACITY", "WAIT_BACKOFF", "WAIT_DEPENDENCY", "POLL"):
                         break
                     try:
-                        ok = self._exec_action(led, bid, dec, contract, ch, node_cfg)
+                        ok = self._exec_action(led, bid, dec, contract, ch, b_node_cfg)
                     except Exception as e:  # noqa: BLE001 —— 单分支异常隔离为闸门而不是炸掉整轮 tick
                         with led.edit() as s:
                             bb = s["branches"].get(bid)
@@ -1264,24 +1333,27 @@ class Engine:
         script_name = self.backend.script_name(node_cfg) if hasattr(self.backend, "script_name") else (
             "job.sbatch" if scheduler == "slurm" else "job.pbs"
         )
-        ppn_eff = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64)))
+        b_node = self._branch_node(st, b)
+        b_ppn = self._branch_ppn(st, b)
+        b_v6 = self._branch_use_vasp6(st, b, node_cfg)
+        ppn_eff = min(b_ppn, int(node_cfg.get("max_ppn", 64)))
         post_lines = bader_post_vasp_lines() if b.get("stage") == "bader" else None
         job_script = render_job_script(
             node_cfg, job_name=job_name, ppn=ppn_eff,
             mem_gb=int(st["mem_gb"]) if scheduler == "slurm" else None,
             require_ld_library=node_needs_ld_library(node_cfg),
-            use_vasp6=bool(st.get("use_vasp6", False)),
+            use_vasp6=b_v6,
             post_vasp_lines=post_lines,
         )
         (target_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
 
-        pmode = self.backend.potcar_mode(st["node"])
+        pmode = self.backend.potcar_mode(b_node)
         potcar_err: list[str] = []
         if pmode == "local_upload":
             try:
                 ok_p, msg_p = self.backend.ensure_local_potcar(
                     target_dir, b_contract, b["species_order"],
-                    node_cfg=node_cfg, use_vasp6=bool(st.get("use_vasp6", False)),
+                    node_cfg=node_cfg, use_vasp6=b_v6,
                 )
             except TypeError:
                 ok_p, msg_p = self.backend.ensure_local_potcar(target_dir, b_contract, b["species_order"])
@@ -1458,7 +1530,8 @@ class Engine:
         if b.get("input_audit_errors"):
             return False
 
-        project, run_id, node_name = st["project"], st["run_id"], st["node"]
+        project, run_id = st["project"], st["run_id"]
+        node_name = self._branch_node(st, b)
         pmode = self.backend.potcar_mode(node_name)
         scheduler = str(node_cfg.get("scheduler", "slurm")).lower()
         script_name = self.backend.script_name(node_cfg) if hasattr(self.backend, "script_name") else (
@@ -1479,6 +1552,7 @@ class Engine:
                 N = int(bb.get("attempt", 0)) + 1
                 bb["attempt"] = N
             bb["status"] = "submitting"
+            bb["node"] = node_name
             bb["remote_dir"] = remote_attempt_path(
                 node_cfg, project, run_id, bid, N,
                 task_id=st.get("task_id") if st.get("dir_layout_version", 2) == 2 else None,
@@ -1509,13 +1583,15 @@ class Engine:
             in_dir.parent.mkdir(parents=True, exist_ok=True)
             os.rename(tmp_in, in_dir)
 
-        ppn_eff = min(int(st2["ppn"]), int(node_cfg.get("max_ppn", 64)))
+        b2_ppn = self._branch_ppn(st2, b2)
+        b2_v6 = self._branch_use_vasp6(st2, b2, node_cfg)
+        ppn_eff = min(b2_ppn, int(node_cfg.get("max_ppn", 64)))
         post_lines = bader_post_vasp_lines() if b2.get("stage") == "bader" else None
         job_script = render_job_script(
             node_cfg, job_name=job_name, ppn=ppn_eff,
             mem_gb=int(st2["mem_gb"]) if scheduler == "slurm" else None,
             require_ld_library=node_needs_ld_library(node_cfg),
-            use_vasp6=bool(st2.get("use_vasp6", False)),
+            use_vasp6=b2_v6,
             post_vasp_lines=post_lines,
         )
         (in_dir / script_name).write_text(job_script, encoding="utf-8", newline="\n")
@@ -1570,7 +1646,7 @@ class Engine:
                 bb["submit_error"] = None
                 s["receipts"].append({
                     "ts": bb["submitted_ts"], "branch_id": bid, "attempt": N,
-                    "job_id": res_s, "remote_dir": remote_dir, "type": "submit",
+                    "node": node_name, "job_id": res_s, "remote_dir": remote_dir, "type": "submit",
                 })
                 s["receipts"] = s["receipts"][-100:]
             elif _is_uncertain_submit(str(res_s)):
@@ -1593,7 +1669,8 @@ class Engine:
                                st: dict[str, Any], check_cores: bool = True,
                                oszicar_text: str = "", xdatcar_text: str = "") -> tuple[str, dict[str, Any], list[Finding]]:
         b_contract = contract.for_branch(b)
-        expected_cores = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64))) if check_cores else None
+        b_ppn = self._branch_ppn(st, b)
+        expected_cores = min(b_ppn, int(node_cfg.get("max_ppn", 64))) if check_cores else None
         aimd_spec = None
         if b.get("stage") == "aimd":
             aimd_spec = {
@@ -1699,11 +1776,12 @@ class Engine:
         attempt_dir = led.branch_dir(bid) / f"a{attempt}"
         collected = attempt_dir / ("collected" if recollect_seq == 0 else f"collected_r{recollect_seq}")
 
+        node_name = self._branch_node(st, b)
         if not collected.is_dir():
             try:
-                ok, msg = self.backend.collect_outputs(st["node"], b["remote_dir"], collected, stage=b["stage"])
+                ok, msg = self.backend.collect_outputs(node_name, b["remote_dir"], collected, stage=b["stage"])
             except TypeError:
-                ok, msg = self.backend.collect_outputs(st["node"], b["remote_dir"], collected)
+                ok, msg = self.backend.collect_outputs(node_name, b["remote_dir"], collected)
             if not ok:
                 with led.edit() as s:
                     bb = s["branches"][bid]
@@ -1719,7 +1797,7 @@ class Engine:
         vout = vout_p.read_text(encoding="utf-8", errors="replace") if vout_p.is_file() else ""
         if b.get("stage") == "neb":
             b_contract = contract.for_branch(b)
-            expected_cores = min(int(st["ppn"]), int(node_cfg.get("max_ppn", 64)))
+            expected_cores = min(self._branch_ppn(st, b), int(node_cfg.get("max_ppn", 64)))
             e_init = b.get("neb_init_energy_eV")
             e_final = b.get("neb_final_energy_eV")
             for key_b, is_init in ((b.get("neb_init_branch"), True), (b.get("neb_final_branch"), False)):
@@ -1943,7 +2021,9 @@ class Engine:
         with led.edit() as s:
             if child_id not in s["branches"]:
                 s["branches"][child_id] = {
-                    "id": child_id, "group": b["group"], "stage": "static", "want_static": False,
+                    "id": child_id, "group": b["group"],
+                    "node": b.get("node"), "ppn": b.get("ppn"), "use_vasp6": b.get("use_vasp6"),
+                    "stage": "static", "want_static": False,
                     "want_dos": bool(b.get("want_dos", False)),
                     "dos_kpoints_grid": b.get("dos_kpoints_grid"),
                     "nedos": int(b.get("nedos", 2000)),
@@ -1998,7 +2078,9 @@ class Engine:
         with led.edit() as s:
             if child_id not in s["branches"]:
                 s["branches"][child_id] = {
-                    "id": child_id, "group": b["group"], "stage": "dos", "want_static": False,
+                    "id": child_id, "group": b["group"],
+                    "node": b.get("node"), "ppn": b.get("ppn"), "use_vasp6": b.get("use_vasp6"),
+                    "stage": "dos", "want_static": False,
                     "want_dos": False, "dos_kpoints_grid": b.get("dos_kpoints_grid"),
                     "nedos": int(b.get("nedos", 2000)),
                     "dos_child_id": None, "dos_child_spawned": True, "dos_root_id": root_id,
@@ -2047,7 +2129,9 @@ class Engine:
         with led.edit() as s:
             if child_id not in s["branches"]:
                 s["branches"][child_id] = {
-                    "id": child_id, "group": b["group"], "stage": "bader", "want_static": False,
+                    "id": child_id, "group": b["group"],
+                    "node": b.get("node"), "ppn": b.get("ppn"), "use_vasp6": b.get("use_vasp6"),
+                    "stage": "bader", "want_static": False,
                     "want_dos": False, "want_bader": False,
                     "dos_child_id": None, "dos_child_spawned": True, "dos_root_id": root_id,
                     "bader_child_id": None, "bader_child_spawned": True, "bader_root_id": root_id,
@@ -2108,7 +2192,7 @@ class Engine:
                 if choice in ("abort", "reject") and rec_pre.get("branch_id") in s["branches"]:
                     bb = s["branches"][rec_pre["branch_id"]]
                     if bb.get("job_id") and bb.get("status") in ("submitted", "running"):
-                        to_cancel.append((s["node"], [str(bb["job_id"])]))
+                        to_cancel.append((self._branch_node(s, bb), [str(bb["job_id"])]))
         except _Rollback as rb:
             return rb.payload
 
@@ -2135,7 +2219,7 @@ class Engine:
                 if not b or b.get("status") == "verified":
                     continue
                 if b.get("job_id") and b.get("status") in ("submitted", "running", "submitting"):
-                    cancel_groups.setdefault(s["node"], []).append(str(b["job_id"]))
+                    cancel_groups.setdefault(self._branch_node(s, b), []).append(str(b["job_id"]))
                 b["status"] = "failed_terminal"
                 b["terminal_reason"] = "用户主动终止 (abort_branches)"
                 aborted.append(bid)
@@ -2599,10 +2683,15 @@ class Engine:
                     project, tid, current_run=run_id,
                     latest_verified_run=(run_id if summary["complete"] else None),
                 )
-                self._sync_remote_task_pointer(
-                    (st or {}).get("node") or "master", project, tid, run_id,
-                    run_id if summary["complete"] else None,
+                sync_nodes = sorted(
+                    {self._branch_node(st or {}, b) for b in ((st or {}).get("branches") or {}).values()}
+                    | {str((st or {}).get("node") or "master")}
                 )
+                for n_sync in sync_nodes:
+                    self._sync_remote_task_pointer(
+                        n_sync, project, tid, run_id,
+                        run_id if summary["complete"] else None,
+                    )
             except Exception:  # noqa: BLE001
                 pass
         wake: dict[str, Any] = {
@@ -2643,6 +2732,7 @@ def _write_reports(rdir: Path, summary: dict[str, Any], st: dict[str, Any], writ
         bdir = (rdir / "work" / bid) if v2 else (rdir / bid)
         card = {
             "branch_id": bid, "group": b.get("group"), "stage": b.get("stage"),
+            "node": b.get("node") or st.get("node"),
             "status": b.get("status"), "audit_class": b.get("audit_class"),
             "adopted_attempt": (att if att > 0 and b.get("status") != "reused" else None),
             "attempts_total": att,
