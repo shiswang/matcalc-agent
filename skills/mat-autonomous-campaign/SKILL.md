@@ -27,7 +27,7 @@ metadata:
   - 已经有本地一批 OUTCAR，想按统一 MP U / POTCAR / NSW 口径做**只读离线协议复审**（用 `existing_outcar` 分支，零集群消耗）。
 - **不适用**：
   - 单步原子操作或一次性查询（直接用 63 个 MCP 工具更快）；
-  - AIMD 扩散系数 MSD 拟合、E_hull 直接计算（分别走 [mat-diffusion-aimd](../mat-diffusion-aimd/SKILL.md)、[mat-ehull-stability](../mat-ehull-stability/SKILL.md)）；
+  - E_hull 相图直接计算（走 [mat-ehull-stability](../mat-ehull-stability/SKILL.md)）；
   - 需要 Agent 在循环里凭感觉改泛函、U、赝势或 k 点的探索——**本引擎热循环禁止修改任何物理参数**。
 
 ## 前置条件
@@ -58,9 +58,12 @@ metadata:
   - 自有体系若参考 `suggest_u` 填 U，标 `"u_source": "advisory"` ——引擎会在提交前强制挂 `non_mp_u` 闸门请用户拍板；用户已拍板过的值标 `"user_confirmed"` 不再重复问。
   - 含 f 电子体系加 U 须配 `"ldau_l": {"Ce": 3}`，`LMAXMIX=6` 自动展开。
 - `branches`（每个分支）：
-  - `id`（唯一，只用安全字符）、`stage`（`"relax"` / `"static"` / `"dos"` / `"aimd"`）、`want_static`（relax 默认 `true`：收敛后自动派生 `NSW=0, IBRION=-1, ISIF=2, ICHARG=2, ISTART=0` 的静态子分支，结算**只用静态能量**）。
-  - **DOS 选项**：独立 `stage: "dos"` 或在 `relax`/`static` 分支加 `"want_dos": true`（可选 `dos_kpoints_grid`、`nedos`），自动派生 `<id>__dos`、回收 `vasprun.xml`/`DOSCAR`、提取带隙并生成 `tdos.png`（不参与组能量求和）。
-  - **AIMD 选项**：`stage: "aimd"` 配 `aimd_steps`、`aimd_temp`（可选 `aimd_temp_end`、`aimd_potim`、`aimd_ensemble: "nvt"|"npt"`、`aimd_temp_tol_pct`），按 `OSZICAR`/`XDATCAR` 真实步数审计、有界 `CONTCAR` 断点续算并记录全部分段 `XDATCAR`。
+  - `id`（唯一，只用安全字符）、`stage`（`"relax"` / `"static"` / `"dos"` / `"aimd"` / `"bader"` / `"neb"`）、`want_static`（relax 默认 `true`：收敛后自动派生 `NSW=0, IBRION=-1, ISIF=2, ICHARG=2, ISTART=0` 的静态子分支，结算**只用静态能量**）。
+  - **分支级多集群路由**：可选在单分支设 `node` / `ppn` / `use_vasp6` 覆盖顶层默认值（派生 `__static`/`__dos`/`__bader` 自动继承）；支持顶层 `budgets.max_parallel_per_node` 控制各集群独立并发配额。
+  - **分支依赖 DAG**：可选 `depends_on`、`poscar_from`、`neb_final_from`、`inherit_velocities`（支持端点弛豫→CI-NEB、熔融→淬火→平衡→多温 AIMD，内置环检测与上游失败级联终止）。
+  - **DOS / Bader 选项**：独立 `stage: "dos"` / `"bader"` 或在 `relax`/`static` 分支加 `"want_dos": true` / `"want_bader": true`（可共存），自动派生子分支并提取带隙、`tdos.png` 或 Bader 净电荷表（均不污染组能量）。
+  - **CI-NEB 选项**：`stage: "neb"` 配 `neb_images`、`neb_final_poscar`（或 `neb_final_from`）、可选 `neb_init_branch`/`neb_final_branch`，自动检查端点一致性与 `ppn % neb_images == 0`、受力未收敛有界 `RESUME_NEB` 并出 `neb_profile.png`。
+  - **AIMD 与离子输运选项**：`stage: "aimd"` 配 `aimd_steps`、`aimd_temp`（可选 `aimd_temp_end`、`aimd_potim`、`aimd_ensemble: "nvt"|"npt"`、`aimd_diffusion_species`、`aimd_dim`、`aimd_fit_window`），按 `OSZICAR`/`XDATCAR` 真实步数审计、速度连续 `RESUME_AIMD` 续算，自动拼接多段 `XDATCAR` 拟合 MSD/扩散系数 $D$/Nernst-Einstein 电导率 $\sigma$ 与多温 Arrhenius 激活能 $E_a$。
   - `group`：比较组名。**不同化学计量体系的参考项只有在同一反应方程里才放同一 `group` 和 `coeff`**。
   - `coeff`：组结算值 $E_{\text{group}} = \sum_i \nu_i E_i$ 的化学计量系数。例如 O 空位形成能 $E_f = E_{\text{缺陷}} - E_{\text{母体}} + \frac{1}{2}E_{\text{O}_2}$：缺陷分支 `coeff: 1.0`、母体 `coeff: -1.0`、O₂ 参考 `coeff: 0.5` 且 `"is_reference": true, "reference_mode": "molecule"`（分子参考自动用 Γ `1×1×1`、`ISMEAR=0`、`SIGMA=0.01`、关闭 `+U`，同时锁定 `ENCUT`/`IVDW`/`POTCAR`）。
   - `equations`（可选顶层字段，推荐用于多位点共享同一母体与 O₂/N₂ 参考态）：`{"Ef_A": {"site_A": 1.0, "parent": -1.0, "O2": 0.5}, "Ef_B": {"site_B": 1.0, "parent": -1.0, "O2": 0.5}}`；母体和参考态只跑一次，自动只取静态子分支能量，并在同化学计量族内做 `<0.1 eV` 置信度检查。
@@ -72,8 +75,9 @@ metadata:
 ```powershell
 $env:PYTHONIOENCODING='utf-8'
 .\.venv\Scripts\python.exe scripts\agent_core.py validate-spec --spec server\outputs\<project>\spec_<run_id>.json
-# 真实提交前建议先做一次只读集群体检（不建目录、不交作业）
+# 真实提交前建议先做一次只读集群体检（单节点或 --all 全集群巡检，不建目录、不交作业）
 .\.venv\Scripts\python.exe scripts\agent_core.py doctor --node bkzhang
+.\.venv\Scripts\python.exe scripts\agent_core.py doctor --all
 ```
 
 退出判据：退出码 `0` 且 stdout 单行 JSON 的 `"ok": true`（`contract_hash` 非空）。
@@ -119,6 +123,9 @@ $env:PYTHONIOENCODING='utf-8'
 .\.venv\Scripts\python.exe scripts\agent_core.py mlip-preopt --in-dir <dir> --out-dir <out> --top-k 5  # 批量预弛豫与 Top-K 去重粗筛
 .\.venv\Scripts\python.exe scripts\agent_core.py recipe --kind defect_formation --project <P> --poscar <POSCAR> --out <spec.json>  # 一键编译过审 spec（支持 defect_formation/adsorption_sites/dos_band/aimd_arrhenius/convergence_test/neb_barrier）
 .\.venv\Scripts\python.exe scripts\agent_core.py dashboard --project <P>                               # 生成离线只读 HTML 看板（含待审批闸门与内联图表）
+.\.venv\Scripts\python.exe scripts\agent_core.py analyze-diffusion --xdatcar <seg1> --xdatcar <seg2> --species Li --temp 800 --potim 1.0  # 独立多段 XDATCAR MSD/D/σ 后处理
+.\.venv\Scripts\python.exe scripts\agent_core.py run-convergence --bundle <conv_bundle.json> --tol-mev-per-atom 1.0  # 自动执行收敛测试包并输出推荐 ENCUT/k 网格与曲线
+.\.venv\Scripts\python.exe scripts\agent_core.py export-bundle --project <P> [--task <T>] --run <R>    # 只读导出可复现归档包与数值接地双语 Methods（排除原始 POTCAR）
 .\.venv\Scripts\python.exe scripts\agent_core.py status --project <P> [--task <T>] --run <R>           # 纯本地只读
 .\.venv\Scripts\python.exe scripts\agent_core.py plan --project <P> [--task <T>] --run <R>             # 纯本地只读预览下一动作
 .\.venv\Scripts\python.exe scripts\agent_core.py anomaly-packet --project <P> [--task <T>] --run <R>   # 只读导出有界异常包（wake_event.json 也会自动附带）

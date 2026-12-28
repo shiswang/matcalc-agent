@@ -2535,10 +2535,11 @@ class Engine:
         ]
         all_done = all(b.get("status") in ("verified", "reused") for b in branches.values())
         result = {
-            "project": project, "run_id": run_id,
+            "project": project, "task_id": st.get("task_id"), "run_id": run_id,
             "complete": all_done and all(g["complete"] for g in groups.values()),
             "simulated": bool(st.get("simulated")),
             "contract_hash": st.get("contract_hash"),
+            "contract": dict(st.get("contract") or {}),
             "verified_or_reused_count": sum(1 for b in branches.values() if b.get("status") in ("verified", "reused")),
             "failed_branches": failed_branches, "open_gates_count": len(open_gates),
             "open_gates": open_gates, "groups": groups, "equations": equations_out,

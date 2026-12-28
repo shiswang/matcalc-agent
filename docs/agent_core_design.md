@@ -379,3 +379,36 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
 2. **`dsh-plugin` 与 `dsh_bridge.py` 只读接通 AgentCore**：
    - `dsh_bridge.py` 新增只读 `agent_core_list` / `agent_core_gates` 并在 `list_tasks` 附加 `agent_core_tasks` / `agent_core_open_gates`；
    - `dsh-plugin/index.js` 严格守住「普通聊天零注入」红线，仅在显式任务/闸门状态查询或已聚焦会话控制词时按需注入只读 AgentCore 进度与待审批闸门命令提示，绝不自动推进或审批，且 MCP 工具契约仍严格锁定 63。
+
+---
+
+## 15. 分支依赖 DAG 与 AIMD 离子输运后处理（Phase 4，2026-12-28）
+
+1. **通用分支依赖图（`depends_on` / `poscar_from` / `neb_final_from`）**：
+   - `validate_spec_dict` 支持声明式分支依赖，自动合并 `poscar_from` / `neb_final_from` / `neb_init_branch` / `neb_final_branch` 至 `depends_on`，执行存在性检查（`DAG_UNKNOWN_DEPENDENCY`）与拓扑环检测（`DAG_CYCLE_DETECTED`）；按拓扑序为未重复贴 POSCAR 的下游分支推导原型结构用于编译期物理契约核验；
+   - 运行期 `_eval_branch_deps` 在 `plan` / `_tick_locked` 统一判定上游就绪态：未就绪返回 `WAIT_DEPENDENCY`，上游终结失败立即级联 `ABORT_FAILED_DEP`（不空耗算力）；上游核验后 `_prepare_draft` 自动拉取其 `last_contcar_path`（AIMD 设 `inherit_velocities: true` 时无损保留速度与热浴块），支持 `端点弛豫 → 统一静态 → CI-NEB` 及 `熔融 → 淬火 → 平衡 → 多温生产 NVT` 完整串联。
+2. **多段 AIMD 输运后处理闭环（`diffusion.py` + CLI `analyze-diffusion`）**：
+   - 纯 NumPy 实现（不依赖 pymatgen 已移除的 `DiffusionAnalyzer`），顺序拼接 `RESUME_AIMD` 多段 `XDATCAR`（兼容 NVT 单头与 NPT 逐帧晶格头），在分数坐标差分上执行最小镜像解卷绕计算 MSD、线性区拟合扩散系数 $D$、Nernst-Einstein 电导率 $\sigma$（`mS/cm` 与 `S/m`）及骨架熔化/短轨迹/低 $R^2$ 审计警告；
+   - 分支设 `aimd_diffusion_species` 后自动落盘 `msd_<sp>.csv` / `msd_<sp>.png` / `diffusion_<sp>.json`；`synthesize` 跨恒温核验分支自动聚合多温 Arrhenius 拟合（$E_a$、$D_0$、$R^2$、300 K 外推 $D$ 与 $\sigma$），产出 `arrhenius_<sp>.png` / `.json`，并完整接入 `report.md`、`dashboard.py` 与 `check-grounding`；
+   - `aimd_arrhenius` 配方同步扩展 `mobile_species` 自动识别与 `--melt-temp` 熔融-淬火-平衡前序 DAG 编排。
+
+---
+
+## 16. 分支级异构多集群路由与全集群巡检（Phase 5，2026-12-28）
+
+1. **分支级节点、核数与 VASP 版本路由**：
+   - 支持在单个 `spec.json` 内按分支覆盖 `node` / `ppn` / `use_vasp6`（自动由派生 `__static` / `__dos` / `__bader` 子分支继承），允许同一次任务跨 Slurm（`remote_cat`）与 Torque/PBS（`local_upload`）异构混跑；
+   - `plan` / `_tick_locked` / `_prepare_draft` / `_submit_branch` / `_collect_and_audit` / `approve` / `abort_branches` 及 `housekeep.apply_cleanup` 均按分支实际执跑节点隔离路由与撤单/清理；支持 `budgets.max_parallel_per_node`（整型或按节点字典）隔离单集群并发配额，隔离节点闸门仅挂起路由到该节点的分支而不阻塞其它健康集群。
+2. **全集群只读巡检（`SshBackend.doctor_all` / CLI `doctor --all`）**：
+   - 一键遍历 `clusters.json` 全部节点，汇总 `healthy_nodes` / `quarantined_ok_nodes` / `failed_nodes` 与 `recommended_node`（优先非隔离健康默认节点），全程零目录创建、零作业提交、零凭据泄漏。
+
+---
+
+## 17. 自动收敛性判定与可复现论文归档包（Phase 6，2026-12-28）
+
+1. **自动收敛性测试执行与 `<tol meV/atom` 尾部全收敛判定（`convergence.py` + CLI `run-convergence`）**：
+   - 消费 `recipe --kind convergence_test` 产出的独立契约规格包，幂等推进全部 ENCUT / KPOINTS 扫描点；
+   - 以最高截断能或最密 k 网格为基准，采用「尾部单调全收敛」规则（推荐点 $i$ 须满足对全部 $j \ge i$ 均有 $|\Delta E_j| \le \text{tol}$），避免偶然过零误判，产出 `convergence_summary.json`、`convergence_report.md`、`convergence_curve.png` 与可直接写回正式计算 `contract` 的 `recommended_contract_patch`。
+2. **只读可复现归档包与数值接地双语 Methods（`bundle.py` + CLI `export-bundle`）**：
+   - 对任意已完成 `run` 纯只读打包 `repro_bundle/`：`protocol_table.md` / `protocol_contract.json`（含反解 POTCAR TITEL 指纹）、`inputs_snapshot/<branch>/`（最终采纳 attempt 的 `INCAR`/`KPOINTS`/`POSCAR`/`CONTCAR`，**严格排除 `POTCAR`/`WAVECAR`/`CHGCAR` 以守住赝势版权与体积红线**）、`results/`（`summary.json`/`comparison.csv`/`report.md`/全部 PNG&TXT 图表）与 `bundle_manifest.json`（全文件 SHA256 清单）；
+   - 确定性生成中英双语论文计算方法与结果摘要 `methods_zh.md` / `methods_en.md`，强制经 `check_numeric_grounding` 核验零未接地幻觉数字（`grounding_check.ok == true`）。

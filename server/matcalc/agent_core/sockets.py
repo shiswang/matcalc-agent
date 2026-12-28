@@ -144,8 +144,25 @@ def _fallback_prose(summary: dict[str, Any]) -> str:
 
 
 def collect_verified_numbers(summary: dict[str, Any]) -> list[float]:
-    """提取 summary 中所有已核验数值（组/方程能量、逐分支能量、DOS 带隙/费米能、AIMD 步数/温度）。"""
+    """提取 summary 中所有已核验数值（协议参数、组/方程能量、逐分支能量、DOS/AIMD/Arrhenius/Bader/NEB）。"""
     verified: set[float] = set()
+    c = summary.get("contract") or {}
+    if isinstance(c, dict):
+        for key in ("encut", "ismear", "sigma", "ivdw", "ediff", "ediffg", "kspacing", "ispin"):
+            if c.get(key) is not None:
+                val = float(c[key])
+                verified.add(val)
+                if key == "ediffg":
+                    verified.add(abs(val))
+        for k_int in (c.get("kpoints_grid") or []):
+            if k_int is not None:
+                verified.add(float(k_int))
+        for u_val in (c.get("u_map") or {}).values():
+            if u_val is not None:
+                verified.add(float(u_val))
+        for m_val in (c.get("magmom") or {}).values():
+            if m_val is not None:
+                verified.add(float(m_val))
     for g in (summary.get("groups") or {}).values():
         for key in ("value_eV", "min_peer_gap_eV"):
             if g.get(key) is not None:

@@ -281,6 +281,20 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument("--fit-window", default="0.2,0.8", help="线性拟合区间比例 start,end")
     ad.add_argument("--carrier-charge", type=float, default=None, help="载流子形式电荷（缺省按物种自动查表）")
     ad.add_argument("--out-dir", default=None, help="可选输出 CSV/JSON/PNG 目录（缺省仅输出 JSON 到 stdout）")
+
+    rcv = sub.add_parser("run-convergence", help="执行 convergence_test 规格包全部点并按 meV/atom 阈值判定推荐 ENCUT/k 网格")
+    rcv.add_argument("--bundle", required=True, help="recipe --kind convergence_test 生成的规格包 JSON")
+    rcv.add_argument("--tol-mev-per-atom", type=float, default=1.0)
+    rcv.add_argument("--poll-interval", type=float, default=60.0)
+    rcv.add_argument("--max-wall-seconds", type=float, default=86400.0)
+    rcv.add_argument("--out-dir", default=None)
+    rcv.add_argument("--simulate", action="store_true")
+
+    eb = sub.add_parser("export-bundle", help="只读导出可复现归档包与数值接地的中英双语 Methods（不含原始 POTCAR）")
+    eb.add_argument("--project", required=True)
+    eb.add_argument("--task", default=None)
+    eb.add_argument("--run", required=True)
+    eb.add_argument("--out-dir", default=None)
     return p
 
 
@@ -602,6 +616,36 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             _emit({"ok": True, **res})
             return 0
+
+        if args.cmd == "run-convergence":
+            try:
+                from .convergence import run_convergence_suite
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.convergence import run_convergence_suite
+            res = run_convergence_suite(
+                args.bundle, simulate=bool(args.simulate),
+                tol_mev_per_atom=float(args.tol_mev_per_atom),
+                poll_interval=float(args.poll_interval),
+                max_wall_seconds=float(args.max_wall_seconds),
+                out_dir=args.out_dir,
+            )
+            compact = {k: v for k, v in res.items() if k not in ("encut_convergence", "kpoints_convergence")}
+            for key in ("encut_convergence", "kpoints_convergence"):
+                ev_obj = res.get(key)
+                compact[key] = None if not ev_obj else {
+                    k2: ev_obj.get(k2) for k2 in ("count", "converged", "recommended_tag", "recommended", "reference_tag")
+                }
+            _emit(compact)
+            return 0 if res.get("status") in ("done", "paused_gate") else 3
+
+        if args.cmd == "export-bundle":
+            try:
+                from .bundle import export_reproducibility_bundle
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.bundle import export_reproducibility_bundle
+            res = export_reproducibility_bundle(args.project, args.run, task_id=args.task, out_dir=args.out_dir)
+            _emit(res)
+            return 0 if res.get("ok") else 2
 
         _emit({"ok": False, "error": f"未知命令 {args.cmd}"})
         return 2

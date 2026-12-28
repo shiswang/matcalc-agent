@@ -149,6 +149,7 @@ def _summarize_run_dir(project: str, task_id: Optional[str], run_id: str, rdir: 
         "bader_results": summ.get("bader_results") or {},
         "neb_results": summ.get("neb_results") or {},
         "plots": plots,
+        "has_repro_bundle": (rdir / "repro_bundle" / "bundle_manifest.json").is_file(),
         "run_dir": str(rdir.resolve()),
     }
 
@@ -251,6 +252,8 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             badges.append("<span class='badge badge-sim'>SIMULATED</span>")
         if r["mlip_preopt_count"]:
             badges.append(f"<span class='badge badge-info'>MLIP×{r['mlip_preopt_count']}</span>")
+        if r.get("has_repro_bundle"):
+            badges.append("<span class='badge badge-ok'>repro_bundle</span>")
 
         cnt_txt = ", ".join(f"{k}:{v}" for k, v in sorted((r.get("branch_counts") or {}).items()))
         # 组能量表

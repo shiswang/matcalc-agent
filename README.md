@@ -6,7 +6,7 @@
 
 MatCalcAgent is an agent-agnostic [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for computational materials science. It exposes **63 deterministic tools** covering structure building (pymatgen / ASE), VASP input generation and validation, HPC job submission and monitoring, output parsing, property workflows (DOS, bands, EOS, Bader, optics, interfaces, NEB, XRD) and Materials Project thermodynamics. Any MCP client — Codex, Claude Code, Cursor or a custom agent — can use it.
 
-The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~22k lines of Python, a 422-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
+The design goal is **reproducible science with LLMs**: the model orchestrates but never free-generates physical parameters; VASP inputs are validated, placeholder structures are blocked from cluster submission, failures use structured `E_*` error codes, and workflow state is idempotent and persisted on disk. The repository contains ~25k lines of Python, a 431-case offline regression suite and GitHub Actions CI. Tool contracts: [`MCP.md`](MCP.md); agent-facing rules: [`AGENTS.md`](AGENTS.md). Released under the [MIT License](LICENSE); VASP binaries, POTCAR pseudopotentials and cluster credentials are not distributed.
 
 中文文档见下文。
 
@@ -94,16 +94,20 @@ matcalc-agent/
 ```bat
 REM 离线端到端演示（仿真后端，不连集群、不写仓库 outputs/）
 .venv\Scripts\python.exe scripts\agent_core.py demo
-REM 真实任务：先只读校验 spec 与集群体检，再后台跑「闸门唤醒」循环（遇人工闸门自动退出并写 wake_event.json）
+REM 真实任务：先只读校验 spec 与集群体检（单节点或 --all 全集群），再后台跑「闸门唤醒」循环（遇人工闸门自动退出并写 wake_event.json）
 .venv\Scripts\python.exe scripts\agent_core.py validate-spec --spec spec.json
-.venv\Scripts\python.exe scripts\agent_core.py doctor --node bkzhang
+.venv\Scripts\python.exe scripts\agent_core.py doctor --all
 .venv\Scripts\python.exe scripts\agent_core.py run --spec spec.json --poll-interval 60
+REM 收敛性测试评估、多段 AIMD 输运后处理、离线任务看板与可复现论文包导出
+.venv\Scripts\python.exe scripts\agent_core.py run-convergence --bundle conv_bundle.json --tol-mev-per-atom 1.0
+.venv\Scripts\python.exe scripts\agent_core.py export-bundle --project demo --task vac_task --run r001
+.venv\Scripts\python.exe scripts\agent_core.py dashboard --project demo
 REM 重复测试目录治理：同一任务固定 task_id 自动聚族 r001/r002；随时查看与可逆清理旧批次
 .venv\Scripts\python.exe scripts\agent_core.py runs --project demo --task vac_task
 .venv\Scripts\python.exe scripts\agent_core.py cleanup --project demo --task vac_task --keep-last 3
 ```
 
-热循环纯确定性 Python（零 LLM token），内建 MP 赝势/U 准则、OUTCAR 反解协议审计、SCF 三级阶梯与 CONTCAR 续算、自动派生统一静态、不可变 attempt 目录、提交超时认领防重、契约哈希绑定人工闸门；MCP 工具数仍为 **63**。
+热循环纯确定性 Python（零 LLM token），内建 MP 赝势/U 准则、OUTCAR 反解协议审计、SCF 三级阶梯与 CONTCAR 续算、自动派生统一静态/DOS/Bader、CI-NEB 迁移势垒、分支依赖 DAG 与多段 AIMD MSD/电导率/Arrhenius 后处理、分支级异构多集群路由、隔离 conda MLIP 预优化与 6 类科研配方编译、`<1 meV/atom` 自动收敛性评估、数值接地双语 Methods 可复现导出包与离线 HTML 看板；MCP 工具数仍为 **63**。
 
 ## 运行 MCP Server
 
