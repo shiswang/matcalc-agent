@@ -258,7 +258,9 @@ def apply_gate_choice(br: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any
 def decide_next(br: dict[str, Any], contract: ProtocolContract, budgets: dict[str, int],
                 gates: dict[str, dict], auto_submit: bool, contract_hash: str,
                 node_name: str, node_cfg: Optional[dict[str, Any]] = None,
-                active_jobs_count: int = 0) -> dict[str, Any]:
+                active_jobs_count: int = 0,
+                dep_status: Optional[str] = None,
+                dep_target: Optional[str] = None) -> dict[str, Any]:
     bid = br.get("id", "")
     st = br.get("status", "planned")
 
@@ -267,6 +269,11 @@ def decide_next(br: dict[str, Any], contract: ProtocolContract, budgets: dict[st
 
     if st in ("verified", "reused", "failed_terminal"):
         return act("NOOP")
+    if st in ("planned", "inputs_ready"):
+        if dep_status == "failed":
+            return act("ABORT_FAILED_DEP", failed_dep=dep_target)
+        if dep_status == "waiting":
+            return act("WAIT_DEPENDENCY", waiting_on=dep_target)
     if st == "planned":
         return act("GENERATE_INPUT")
     if st == "waiting_human":

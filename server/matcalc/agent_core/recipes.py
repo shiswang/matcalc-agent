@@ -606,18 +606,33 @@ def compile_aimd_arrhenius(
     potim: Optional[float] = None,
     ensemble: str = "nvt",
     supercell: Optional[list[int]] = None,
+    mobile_species: Optional[str] = None,
+    melt_temp_K: Optional[float] = None,
+    melt_steps: int = 1000,
+    quench_steps: int = 1000,
+    equil_temp_K: Optional[float] = None,
+    equil_steps: int = 500,
     task_id: Optional[str] = None,
     run_id: Optional[str] = None,
     auto_submit: bool = False,
     contract_overrides: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """编译多温度 NVT/NPT AIMD 批次规格（自动含 H 安全步长 0.5 fs，Γ 单点 1×1×1）。"""
+    """编译多温度 NVT/NPT AIMD 批次规格（支持自动离子扩散追踪与可选熔融-淬火-平衡前序 DAG）。"""
     raw = _load_poscar_text(poscar_text, poscar_path)
     st = _apply_supercell(Poscar.from_str(raw).structure, supercell)
     formula = safe_component(st.composition.reduced_formula, "branch_id")
     all_sp = {s.specie.symbol for s in st}
     t_list = [float(t) for t in (temps or [600.0, 800.0, 1000.0, 1200.0])]
     eff_potim = float(potim) if potim is not None else (0.5 if "H" in all_sp else 1.0)
+    ens = str(ensemble).lower()
+
+    eff_mobile: Optional[str] = None
+    if mobile_species is not None:
+        eff_mobile = str(mobile_species).strip() or None
+    else:
+        common_carriers = [el for el in ("Li", "Na", "K", "Ag", "H") if el in all_sp]
+        if len(common_carriers) == 1:
+            eff_mobile = common_carriers[0]
 
     contract = default_contract_for_species(
         all_sp, align_mp=False, encut=450, ismear=0, sigma=0.05,
@@ -627,19 +642,51 @@ def compile_aimd_arrhenius(
         contract.update(contract_overrides)
 
     pos_v5 = _to_vasp5_poscar(st)
-    branches = []
+    branches: list[dict[str, Any]] = []
+    prod_poscar_from: Optional[str] = None
+    if melt_temp_K is not None:
+        t_melt = float(melt_temp_K)
+        t_q_end = float(equil_temp_K) if equil_temp_K is not None else min(t_list)
+        branches.append({
+            "id": "aimd_melt", "group": "prep_melt_quench", "stage": "aimd",
+            "aimd_steps": int(melt_steps), "aimd_temp": t_melt,
+            "aimd_potim": eff_potim, "aimd_ensemble": ens,
+            "poscar_text": pos_v5,
+        })
+        branches.append({
+            "id": "aimd_quench", "group": "prep_melt_quench", "stage": "aimd",
+            "aimd_steps": int(quench_steps), "aimd_temp": t_melt, "aimd_temp_end": t_q_end,
+            "aimd_potim": eff_potim, "aimd_ensemble": ens,
+            "poscar_from": "aimd_melt", "inherit_velocities": True,
+        })
+        prod_poscar_from = "aimd_quench"
+        if int(equil_steps) > 0:
+            branches.append({
+                "id": "aimd_equil", "group": "prep_melt_quench", "stage": "aimd",
+                "aimd_steps": int(equil_steps), "aimd_temp": t_q_end,
+                "aimd_potim": eff_potim, "aimd_ensemble": ens,
+                "poscar_from": "aimd_quench", "inherit_velocities": True,
+            })
+            prod_poscar_from = "aimd_equil"
+
     for t_val in t_list:
         t_lbl = str(int(round(t_val))) if abs(t_val - round(t_val)) < 1e-6 else str(t_val).replace(".", "p")
-        branches.append({
+        br: dict[str, Any] = {
             "id": safe_component(f"aimd_{t_lbl}K", "branch_id"),
             "group": f"aimd_{t_lbl}K",
             "stage": "aimd",
             "aimd_steps": int(steps),
             "aimd_temp": float(t_val),
             "aimd_potim": eff_potim,
-            "aimd_ensemble": str(ensemble).lower(),
-            "poscar_text": pos_v5,
-        })
+            "aimd_ensemble": ens,
+        }
+        if prod_poscar_from:
+            br["poscar_from"] = prod_poscar_from
+        else:
+            br["poscar_text"] = pos_v5
+        if eff_mobile:
+            br["aimd_diffusion_species"] = eff_mobile
+        branches.append(br)
 
     spec: dict[str, Any] = {
         "project": safe_component(project, "project"),
@@ -652,7 +699,9 @@ def compile_aimd_arrhenius(
         "branches": branches,
         "recipe_meta": {
             "recipe": "aimd_arrhenius", "temps_K": t_list, "steps": int(steps),
-            "potim_fs": eff_potim, "ensemble": str(ensemble).lower(),
+            "potim_fs": eff_potim, "ensemble": ens,
+            "mobile_species": eff_mobile,
+            "melt_quench": bool(melt_temp_K is not None),
         },
     }
     if run_id:

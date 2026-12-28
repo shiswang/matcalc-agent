@@ -249,6 +249,11 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--steps", type=int, default=2000, help="aimd_arrhenius: 目标步数")
     rc.add_argument("--potim", type=float, default=None, help="aimd_arrhenius: 时间步长 fs")
     rc.add_argument("--ensemble", default="nvt", choices=["nvt", "npt"])
+    rc.add_argument("--mobile-species", default=None, help="aimd_arrhenius: 目标扩散离子如 Li/Na/H（缺省自动识别）")
+    rc.add_argument("--melt-temp", type=float, default=None, help="aimd_arrhenius: 可选前序高温熔融温度 K（开启 melt->quench->equil DAG）")
+    rc.add_argument("--melt-steps", type=int, default=1000)
+    rc.add_argument("--quench-steps", type=int, default=1000)
+    rc.add_argument("--equil-steps", type=int, default=500)
     rc.add_argument("--encuts", default=None, help="convergence_test: ENCUT 列表如 400,450,500,520,550")
     rc.add_argument("--kgrids", default=None, help="convergence_test: k 网格列表如 2x2x2,3x3x3,4x4x4")
     rc.add_argument("--final-poscar", default=None, help="neb_barrier: 终点 POSCAR 路径")
@@ -265,6 +270,16 @@ def build_parser() -> argparse.ArgumentParser:
     db.add_argument("--project", default=None, help="可选，只生成指定项目；缺省汇总全部项目")
     db.add_argument("--out", default=None, help="可选输出 HTML 路径，默认 outputs/[<project>/]dashboard.html")
     db.add_argument("--no-embed-images", action="store_true", help="不内联 PNG 图表（更小体积）")
+
+    ad = sub.add_parser("analyze-diffusion", help="对一段或多段 XDATCAR 执行离子 MSD、扩散系数 D 与 Nernst-Einstein 电导率 σ 后处理")
+    ad.add_argument("--xdatcar", action="append", dest="xdatcars", required=True, help="按时间序传入一个或多个 XDATCAR 路径")
+    ad.add_argument("--species", required=True, help="目标迁移物种，如 Li / Na / H")
+    ad.add_argument("--temp", type=float, default=300.0, help="温度 K")
+    ad.add_argument("--potim", type=float, default=1.0, help="AIMD 时间步长 fs")
+    ad.add_argument("--dim", type=int, default=3, choices=[1, 2, 3])
+    ad.add_argument("--fit-window", default="0.2,0.8", help="线性拟合区间比例 start,end")
+    ad.add_argument("--carrier-charge", type=float, default=None, help="载流子形式电荷（缺省按物种自动查表）")
+    ad.add_argument("--out-dir", default=None, help="可选输出 CSV/JSON/PNG 目录（缺省仅输出 JSON 到 stdout）")
     return p
 
 
@@ -510,7 +525,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 kw.update({
                     "poscar_path": args.poscar, "temps": ts, "steps": args.steps,
                     "potim": args.potim, "ensemble": args.ensemble,
-                    "supercell": sc, "run_id": args.run,
+                    "supercell": sc, "mobile_species": args.mobile_species,
+                    "melt_temp_K": args.melt_temp, "melt_steps": args.melt_steps,
+                    "quench_steps": args.quench_steps, "equil_steps": args.equil_steps,
+                    "run_id": args.run,
                 })
             elif args.kind == "convergence_test":
                 encs = [int(x) for x in args.encuts.split(",")] if args.encuts else None
@@ -557,6 +575,25 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             _emit(res)
             return 0 if res.get("ok") else 2
+
+        if args.cmd == "analyze-diffusion":
+            try:
+                from .diffusion import analyze_aimd_diffusion
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.diffusion import analyze_aimd_diffusion
+            fw_parts = [float(x) for x in str(args.fit_window).split(",")]
+            res = analyze_aimd_diffusion(
+                args.xdatcars,
+                species=args.species,
+                timestep_fs=float(args.potim),
+                temp_K=float(args.temp),
+                dim=int(args.dim),
+                fit_window=(fw_parts[0], fw_parts[1]),
+                carrier_charge=args.carrier_charge,
+                out_dir=args.out_dir,
+            )
+            _emit({"ok": True, **res})
+            return 0
 
         _emit({"ok": False, "error": f"未知命令 {args.cmd}"})
         return 2

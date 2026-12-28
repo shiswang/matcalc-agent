@@ -208,6 +208,68 @@ def _anions_of(species_order: list[str]) -> list[str]:
     return [e for e in species_order if e in {"O", "F", "S", "N", "Cl", "Se", "Br", "I"}]
 
 
+def _topological_sort_branches(
+    ids_in_order: list[str],
+    deps_by_id: dict[str, list[str]],
+) -> tuple[list[str], Optional[list[str]]]:
+    """对分支依赖图做拓扑排序与环检测；若有环返回 ([], cycle_path)。"""
+    state: dict[str, int] = {bid: 0 for bid in ids_in_order}  # 0=未访, 1=栈上, 2=完成
+    stack: list[str] = []
+    topo: list[str] = []
+
+    def _dfs(u: str) -> Optional[list[str]]:
+        state[u] = 1
+        stack.append(u)
+        for dep in deps_by_id.get(u, []):
+            if dep not in state:
+                continue
+            if state[dep] == 1:
+                idx = stack.index(dep)
+                return stack[idx:] + [dep]
+            if state[dep] == 0:
+                cyc = _dfs(dep)
+                if cyc is not None:
+                    return cyc
+        stack.pop()
+        state[u] = 2
+        topo.append(u)
+        return None
+
+    for bid in ids_in_order:
+        if state[bid] == 0:
+            cyc = _dfs(bid)
+            if cyc is not None:
+                return [], cyc
+    return topo, None
+
+
+def _eval_branch_deps(st: dict[str, Any], b: dict[str, Any]) -> tuple[str, Optional[str]]:
+    """运行期评估上游依赖状态：返回 ('ok', None) | ('waiting', dep_id) | ('failed', dep_id)。"""
+    deps = list(b.get("depends_on") or [])
+    if not deps:
+        return "ok", None
+    branches = st.get("branches") or {}
+    neb_ep_refs = {b.get("neb_init_branch"), b.get("neb_final_branch")} - {None}
+    for dep_id in deps:
+        db = branches.get(dep_id)
+        if not db:
+            return "failed", dep_id
+        dst = db.get("status")
+        if dst == "failed_terminal":
+            return "failed", dep_id
+        if dst not in ("verified", "reused"):
+            return "waiting", dep_id
+        # 若 NEB 关联的端点参考分支派生了统一静态子分支，须等待该静态子分支也完成以便读取端点静态能量
+        if dep_id in neb_ep_refs and db.get("static_child_id"):
+            scid = db["static_child_id"]
+            sb = branches.get(scid)
+            if not sb or sb.get("status") == "failed_terminal":
+                return "failed", scid
+            if sb.get("status") not in ("verified", "reused"):
+                return "waiting", scid
+    return "ok", None
+
+
 def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
     """纯离线规格校验（不读 clusters.json、不写文件、不发网络）。"""
     if not isinstance(spec, dict):
@@ -224,11 +286,15 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
 
     top_mlip = _normalize_mlip_preopt(spec.get("mlip_preopt"), "spec.mlip_preopt")
     seen_ids: set[str] = set()
+    ids_in_order: list[str] = []
+    pre_by_id: dict[str, dict[str, Any]] = {}
+    deps_by_id: dict[str, list[str]] = {}
     parsed_branches: list[dict[str, Any]] = []
     structures: dict[str, str] = {}
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
+    # 第一遍：解析全部基本元数据与依赖边（支持下游分支仅写 poscar_from 而不重复贴 POSCAR）
     for rb in raw_branches:
         if not isinstance(rb, dict):
             raise ValueError("spec.branches 每项须为对象")
@@ -236,6 +302,7 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         if bid in seen_ids:
             raise ValueError(f"重复的 branch id: {bid}")
         seen_ids.add(bid)
+        ids_in_order.append(bid)
 
         stage = str(rb.get("stage", "relax"))
         if stage not in ("relax", "static", "dos", "aimd", "bader", "neb"):
@@ -258,6 +325,23 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         neb_final_energy = float(rb["neb_final_energy_eV"]) if rb.get("neb_final_energy_eV") is not None else None
         neb_init_branch = str(rb["neb_init_branch"]).strip() if rb.get("neb_init_branch") else None
         neb_final_branch = str(rb["neb_final_branch"]).strip() if rb.get("neb_final_branch") else None
+        neb_final_from = str(rb["neb_final_from"]).strip() if rb.get("neb_final_from") else None
+        if neb_final_from and stage != "neb":
+            raise ValueError(f"分支 {bid} 非 neb 阶段不能设置 neb_final_from")
+
+        poscar_from = str(rb["poscar_from"]).strip() if rb.get("poscar_from") else None
+        inherit_velocities = bool(rb.get("inherit_velocities", False))
+        raw_deps = rb.get("depends_on") or []
+        if not isinstance(raw_deps, list):
+            raise ValueError(f"分支 {bid} depends_on 须为字符串列表")
+        merged_deps: list[str] = []
+        for d_raw in [*raw_deps, poscar_from, neb_final_from, neb_init_branch, neb_final_branch]:
+            if d_raw:
+                ds = str(d_raw).strip()
+                if ds and ds not in merged_deps:
+                    merged_deps.append(ds)
+        deps_by_id[bid] = merged_deps
+
         dos_kpts = rb.get("dos_kpoints_grid")
         if dos_kpts is not None:
             if not isinstance(dos_kpts, list) or len(dos_kpts) != 3 or any(int(x) <= 0 for x in dos_kpts):
@@ -282,6 +366,21 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
         if aimd_ensemble is not None and aimd_ensemble not in ("nvt", "npt"):
             raise ValueError(f"分支 {bid} aimd_ensemble 须为 nvt 或 npt，收到 {aimd_ensemble!r}")
         aimd_temp_tol_pct = float(rb.get("aimd_temp_tol_pct", 15.0)) if stage == "aimd" else None
+        aimd_diff_sp = (str(rb["aimd_diffusion_species"]).strip() if rb.get("aimd_diffusion_species") else None) if stage == "aimd" else None
+        aimd_dim = int(rb.get("aimd_dim", 3)) if stage == "aimd" else None
+        if aimd_dim is not None and aimd_dim not in (1, 2, 3):
+            raise ValueError(f"分支 {bid} aimd_dim 须为 1 / 2 / 3，收到 {aimd_dim!r}")
+        aimd_fit_win: Optional[list[float]] = None
+        if stage == "aimd":
+            raw_fw = rb.get("aimd_fit_window")
+            if raw_fw is not None:
+                if not isinstance(raw_fw, list) or len(raw_fw) != 2 or not (0.0 <= float(raw_fw[0]) < float(raw_fw[1]) <= 1.0):
+                    raise ValueError(f"分支 {bid} aimd_fit_window 须为 [start, end] 且满足 0 <= start < end <= 1")
+                aimd_fit_win = [float(raw_fw[0]), float(raw_fw[1])]
+            else:
+                aimd_fit_win = [0.2, 0.8]
+        aimd_carrier_q = (float(rb["aimd_carrier_charge"]) if rb.get("aimd_carrier_charge") is not None else None) if stage == "aimd" else None
+
         is_ref = bool(rb.get("is_reference", False))
         ref_mode = rb.get("reference_mode")
         ref_kpts = rb.get("ref_kpoints_grid")
@@ -302,21 +401,109 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
             ref_sigma = float(ref_sigma)
             if not math.isfinite(ref_sigma) or ref_sigma <= 0:
                 raise ValueError(f"分支 {bid} ref_sigma 须为正有限数")
-        try:
-            canon, pos_sha, species_order, counts = _canonical_poscar_and_meta(
-                poscar_text=rb.get("poscar_text"), poscar_path=rb.get("poscar_path"),
-            )
-        except Exception as e:  # noqa: BLE001
-            errors.append({"code": "POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
-            continue
-        neb_final_sha = None
-        if stage == "neb":
+
+        raw_b_mlip = rb.get("mlip_preopt")
+        if raw_b_mlip is False:
+            b_mlip = None
+        elif raw_b_mlip is not None:
+            b_mlip = _normalize_mlip_preopt(raw_b_mlip, f"分支 {bid} mlip_preopt")
+        elif top_mlip is not None and stage == "relax" and not is_ref:
+            b_mlip = dict(top_mlip)
+        else:
+            b_mlip = None
+
+        pre_by_id[bid] = {
+            "raw": rb,
+            "meta": {
+                "id": bid, "group": str(rb.get("group") or "default"),
+                "stage": stage, "want_static": want_static,
+                "want_dos": want_dos, "dos_kpoints_grid": dos_kpts, "nedos": nedos,
+                "want_bader": want_bader,
+                "depends_on": merged_deps, "poscar_from": poscar_from,
+                "neb_final_from": neb_final_from, "inherit_velocities": inherit_velocities,
+                "neb_images": neb_images, "neb_method": neb_method, "neb_ci": neb_ci,
+                "neb_spring": neb_spring, "neb_ediffg": neb_ediffg, "neb_potim": neb_potim, "neb_nsw": neb_nsw,
+                "neb_init_energy_eV": neb_init_energy, "neb_final_energy_eV": neb_final_energy,
+                "neb_init_branch": neb_init_branch, "neb_final_branch": neb_final_branch,
+                "aimd_steps": aimd_steps, "aimd_temp": aimd_temp, "aimd_temp_end": aimd_temp_end,
+                "aimd_potim": aimd_potim, "aimd_ensemble": aimd_ensemble, "aimd_temp_tol_pct": aimd_temp_tol_pct,
+                "aimd_diffusion_species": aimd_diff_sp, "aimd_dim": aimd_dim,
+                "aimd_fit_window": aimd_fit_win, "aimd_carrier_charge": aimd_carrier_q,
+                "coeff": float(rb.get("coeff", 1.0)),
+                "is_reference": is_ref,
+                "reference_mode": ref_mode,
+                "ref_kpoints_grid": ref_kpts,
+                "ref_ismear": ref_ismear,
+                "ref_sigma": ref_sigma,
+                "mlip_preopt": b_mlip,
+                "existing_outcar": str(rb["existing_outcar"]) if rb.get("existing_outcar") else None,
+                "use_cache": bool(rb.get("use_cache", True)),
+            },
+        }
+
+    # 校验依赖边存在性与 DAG 无环性
+    for bid in ids_in_order:
+        for dep_id in deps_by_id[bid]:
+            if dep_id not in seen_ids:
+                errors.append({
+                    "code": "DAG_UNKNOWN_DEPENDENCY", "severity": "error",
+                    "message": f"分支 {bid} 依赖了不存在的上游分支 '{dep_id}'",
+                    "detail": {"branch_id": bid, "missing_dependency": dep_id}, "branch_id": bid,
+                })
+    topo_order, cycle = _topological_sort_branches(ids_in_order, deps_by_id)
+    if cycle is not None:
+        errors.append({
+            "code": "DAG_CYCLE_DETECTED", "severity": "error",
+            "message": f"分支依赖图存在循环依赖: {' -> '.join(cycle)}",
+            "detail": {"cycle": cycle}, "branch_id": cycle[0],
+        })
+        topo_order = []
+
+    # 第二遍：按拓扑序解析初始或继承原型结构（无环时下游 poscar_from 自动继承上游物种/原型用于编译期物理核验）
+    resolved_pos_by_id: dict[str, tuple[str, str, list[str], list[int]]] = {}
+    parsed_by_id: dict[str, dict[str, Any]] = {}
+    for bid in topo_order:
+        rb = pre_by_id[bid]["raw"]
+        meta = dict(pre_by_id[bid]["meta"])
+        stage = meta["stage"]
+        p_from = meta["poscar_from"]
+        if rb.get("poscar_text") or rb.get("poscar_path"):
             try:
-                fin_canon, fin_sha, _, _ = _canonical_poscar_and_meta(
-                    poscar_text=rb.get("neb_final_poscar"), poscar_path=rb.get("neb_final_path"),
+                canon, pos_sha, species_order, counts = _canonical_poscar_and_meta(
+                    poscar_text=rb.get("poscar_text"), poscar_path=rb.get("poscar_path"),
                 )
             except Exception as e:  # noqa: BLE001
-                errors.append({"code": "NEB_FINAL_POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
+                errors.append({"code": "POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
+                continue
+        elif p_from and p_from in resolved_pos_by_id:
+            canon, pos_sha, species_order, counts = resolved_pos_by_id[p_from]
+        else:
+            errors.append({
+                "code": "POSCAR_INVALID", "severity": "error",
+                "message": f"分支 {bid} 未提供 poscar_text/poscar_path 且无法从 poscar_from={p_from!r} 解析原型结构",
+                "branch_id": bid,
+            })
+            continue
+
+        neb_final_sha = None
+        if stage == "neb":
+            nf_from = meta["neb_final_from"]
+            if rb.get("neb_final_poscar") or rb.get("neb_final_path"):
+                try:
+                    fin_canon, fin_sha, _, _ = _canonical_poscar_and_meta(
+                        poscar_text=rb.get("neb_final_poscar"), poscar_path=rb.get("neb_final_path"),
+                    )
+                except Exception as e:  # noqa: BLE001
+                    errors.append({"code": "NEB_FINAL_POSCAR_INVALID", "severity": "error", "message": f"{type(e).__name__}: {e}", "branch_id": bid})
+                    continue
+            elif nf_from and nf_from in resolved_pos_by_id:
+                fin_canon, fin_sha, _, _ = resolved_pos_by_id[nf_from]
+            else:
+                errors.append({
+                    "code": "NEB_FINAL_POSCAR_INVALID", "severity": "error",
+                    "message": f"NEB 分支 {bid} 未提供 neb_final_poscar/neb_final_path 且无法从 neb_final_from={nf_from!r} 解析终点",
+                    "branch_id": bid,
+                })
                 continue
             try:
                 from ..neb import _endpoint_check
@@ -328,6 +515,7 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
             for w_msg in ep_warns:
                 warnings.append({"code": "NEB_ENDPOINT_WARN", "severity": "warn", "message": w_msg, "branch_id": bid})
             ppn_spec = max(1, int(spec.get("ppn", 16)))
+            neb_images = meta["neb_images"]
             if neb_images and (ppn_spec % neb_images != 0):
                 errors.append({
                     "code": "NEB_PPN_NOT_DIVISIBLE", "severity": "error",
@@ -337,40 +525,29 @@ def validate_spec_dict(spec: dict[str, Any]) -> dict[str, Any]:
             structures[fin_sha] = fin_canon
             neb_final_sha = fin_sha
 
-        raw_b_mlip = rb.get("mlip_preopt")
-        if raw_b_mlip is False:
-            b_mlip = None
-        elif raw_b_mlip is not None:
-            b_mlip = _normalize_mlip_preopt(raw_b_mlip, f"分支 {bid} mlip_preopt")
-        elif top_mlip is not None and stage == "relax" and not is_ref:
-            b_mlip = dict(top_mlip)
-        else:
-            b_mlip = None
+        if stage == "aimd" and meta.get("aimd_diffusion_species"):
+            dsp = meta["aimd_diffusion_species"]
+            if dsp not in species_order:
+                errors.append({
+                    "code": "AIMD_DIFFUSION_SPECIES_MISSING", "severity": "error",
+                    "message": f"AIMD 分支 {bid} 目标扩散物种 {dsp!r} 不在结构元素 {species_order} 中",
+                    "detail": {"species": dsp, "species_order": species_order}, "branch_id": bid,
+                })
+
+        resolved_pos_by_id[bid] = (canon, pos_sha, species_order, counts)
         structures[pos_sha] = canon
-        parsed_branches.append({
-            "id": bid, "group": str(rb.get("group") or "default"),
-            "stage": stage, "want_static": want_static,
-            "want_dos": want_dos, "dos_kpoints_grid": dos_kpts, "nedos": nedos,
-            "want_bader": want_bader,
-            "neb_images": neb_images, "neb_method": neb_method, "neb_ci": neb_ci,
-            "neb_spring": neb_spring, "neb_ediffg": neb_ediffg, "neb_potim": neb_potim, "neb_nsw": neb_nsw,
+        meta.update({
             "neb_final_poscar_sha256": neb_final_sha,
-            "neb_init_energy_eV": neb_init_energy, "neb_final_energy_eV": neb_final_energy,
-            "neb_init_branch": neb_init_branch, "neb_final_branch": neb_final_branch,
-            "aimd_steps": aimd_steps, "aimd_temp": aimd_temp, "aimd_temp_end": aimd_temp_end,
-            "aimd_potim": aimd_potim, "aimd_ensemble": aimd_ensemble, "aimd_temp_tol_pct": aimd_temp_tol_pct,
-            "coeff": float(rb.get("coeff", 1.0)),
-            "is_reference": is_ref,
-            "reference_mode": ref_mode,
-            "ref_kpoints_grid": ref_kpts,
-            "ref_ismear": ref_ismear,
-            "ref_sigma": ref_sigma,
-            "mlip_preopt": b_mlip,
-            "poscar_sha256": pos_sha, "input_poscar_sha256": pos_sha,
-            "species_order": species_order, "counts": counts,
-            "existing_outcar": str(rb["existing_outcar"]) if rb.get("existing_outcar") else None,
-            "use_cache": bool(rb.get("use_cache", True)),
+            "poscar_sha256": pos_sha,
+            "input_poscar_sha256": pos_sha,
+            "species_order": species_order,
+            "counts": counts,
         })
+        parsed_by_id[bid] = meta
+
+    for bid in ids_in_order:
+        if bid in parsed_by_id:
+            parsed_branches.append(parsed_by_id[bid])
 
     # 跨分支物种并集：允许单分支为 O2/N2/未掺杂母体，同时仍捕获整个 run 里完全不存在的孤儿 U 元素
     all_species: set[str] = set()
@@ -625,8 +802,10 @@ class Engine:
         actions = []
         for bid in st["branch_order"]:
             b = st["branches"][bid]
+            dep_st, dep_tgt = _eval_branch_deps(st, b)
             dec = decide_next(b, contract, st["budgets"], st["gates"], st["auto_submit"],
-                              ch, st["node"], node_policy, active_jobs)
+                              ch, st["node"], node_policy, active_jobs,
+                              dep_status=dep_st, dep_target=dep_tgt)
             actions.append({"branch_id": bid, "action": dec["action"], "status": b.get("status"),
                             "detail": {k: v for k, v in dec.items() if k not in ("branch_id", "action", "gate", "overrides")}})
         return {"ok": True, "project": project, "run_id": run_id, "contract_hash": ch, "branch_actions": actions}
@@ -719,10 +898,12 @@ class Engine:
                         break
                     sig_before = _branch_sig(b_now)
                     active_jobs = sum(1 for x in st_now["branches"].values() if x.get("status") in ("submitted", "running"))
+                    dep_st, dep_tgt = _eval_branch_deps(st_now, b_now)
                     dec = decide_next(b_now, contract, st_now["budgets"], st_now["gates"], st_now["auto_submit"],
-                                      ch, st_now["node"], node_policy, active_jobs)
+                                      ch, st_now["node"], node_policy, active_jobs,
+                                      dep_status=dep_st, dep_target=dep_tgt)
                     action = dec["action"]
-                    if action in ("NOOP", "WAIT_GATE", "WAIT_CAPACITY", "WAIT_BACKOFF", "POLL"):
+                    if action in ("NOOP", "WAIT_GATE", "WAIT_CAPACITY", "WAIT_BACKOFF", "WAIT_DEPENDENCY", "POLL"):
                         break
                     try:
                         ok = self._exec_action(led, bid, dec, contract, ch, node_cfg)
@@ -777,6 +958,15 @@ class Engine:
     def _exec_action_inner(self, led: RunLedger, bid: str, dec: dict[str, Any],
                            contract: ProtocolContract, ch: str, node_cfg: dict[str, Any]) -> bool:
         action = dec["action"]
+        if action == "ABORT_FAILED_DEP":
+            with led.edit() as s:
+                bb = s["branches"].get(bid)
+                if not bb or bb.get("status") in ("verified", "reused", "failed_terminal"):
+                    raise _Rollback(False)
+                bb["status"] = "failed_terminal"
+                bb["terminal_reason"] = f"上游依赖分支 {dec.get('failed_dep')} 失败终止"
+            return True
+
         if action == "CONSUME_GATE":
             with led.edit() as s:
                 b = s["branches"].get(bid)
@@ -1105,11 +1295,59 @@ class Engine:
         errs = [f"{f.code}: {f.message}" for f in audit if f.severity == "error"] + potcar_err
         return errs, script_name
 
+    def _resolve_upstream_branch_poscar(self, st: dict[str, Any], src_bid: str,
+                                        keep_aimd_velocities: bool = False) -> tuple[str, str, list[str], list[int]]:
+        """提取已核验上游分支的输出几何（优先 CONTCAR；可选无损保留 AIMD 末态速度与热浴块）。"""
+        up_b = st["branches"][src_bid]
+        cp = Path(up_b.get("last_contcar_path") or "")
+        if cp.is_file() and cp.stat().st_size > 20:
+            raw_cc = cp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            canon_cc, sha_cc, sp_ord, cnts = _canonical_poscar_and_meta(poscar_text=raw_cc)
+            if keep_aimd_velocities and up_b.get("stage") == "aimd":
+                raw_nonempty = [ln.strip() for ln in raw_cc.splitlines() if ln.strip()]
+                if (
+                    len(raw_nonempty) >= 7
+                    and raw_nonempty[5].split() == list(sp_ord)
+                    and len(raw_cc.splitlines()) > len(canon_cc.splitlines())
+                ):
+                    kept = raw_cc.rstrip("\n") + "\n"
+                    return kept, _sha256_bytes(kept.encode("utf-8")), sp_ord, cnts
+            return canon_cc, sha_cc, sp_ord, cnts
+        up_sha = up_b.get("input_poscar_sha256") or up_b["poscar_sha256"]
+        up_txt = st["structures"][up_sha]
+        canon_u, sha_u, sp_ord, cnts = _canonical_poscar_and_meta(poscar_text=up_txt)
+        return (up_txt if keep_aimd_velocities else canon_u), (up_sha if keep_aimd_velocities else sha_u), sp_ord, cnts
+
     def _prepare_draft(self, led: RunLedger, bid: str, contract: ProtocolContract,
                        node_cfg: dict[str, Any], poscar_text: Optional[str] = None,
                        keep_status: Optional[str] = None) -> bool:
         st = led.load()
         b = st["branches"][bid]
+        if not keep_status and (b.get("poscar_from") or b.get("neb_final_from")) and not b.get("upstream_poscar_resolved"):
+            new_pos_tuple = None
+            new_fin_tuple = None
+            if b.get("poscar_from"):
+                want_vel = bool(b.get("stage") == "aimd" and b.get("inherit_velocities"))
+                new_pos_tuple = self._resolve_upstream_branch_poscar(st, b["poscar_from"], keep_aimd_velocities=want_vel)
+            if b.get("neb_final_from"):
+                new_fin_tuple = self._resolve_upstream_branch_poscar(st, b["neb_final_from"], keep_aimd_velocities=False)
+            with led.edit() as s:
+                bb = s["branches"][bid]
+                if new_pos_tuple is not None:
+                    u_txt, u_sha, u_sp, u_cnt = new_pos_tuple
+                    s["structures"][u_sha] = u_txt
+                    bb["poscar_sha256"] = u_sha
+                    bb["input_poscar_sha256"] = u_sha
+                    bb["species_order"] = u_sp
+                    bb["counts"] = u_cnt
+                if new_fin_tuple is not None:
+                    f_txt, f_sha, _, _ = new_fin_tuple
+                    s["structures"][f_sha] = f_txt
+                    bb["neb_final_poscar_sha256"] = f_sha
+                bb["upstream_poscar_resolved"] = True
+            st = led.load()
+            b = st["branches"][bid]
+
         if not keep_status:
             cache_ev = self._check_cache_hit(st["project"], b, contract, st["contract_hash"])
             if cache_ev is not None:
@@ -1553,8 +1791,35 @@ class Engine:
                 collected, b["species_order"], b["counts"], outcar_text=text,
             )
         if b.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict):
-            ev["aimd"]["xdatcar_path"] = (str(xdat_p.resolve()) if xdat_p.is_file() else None)
+            xp_now = str(xdat_p.resolve()) if xdat_p.is_file() else None
+            ev["aimd"]["xdatcar_path"] = xp_now
             ev["aimd"]["oszicar_path"] = (str(osz_p.resolve()) if osz_p.is_file() else None)
+            if cls == "ok" and b.get("aimd_diffusion_species"):
+                all_segs = list(b.get("aimd_xdatcar_segments") or [])
+                if xp_now and xp_now not in all_segs:
+                    all_segs.append(xp_now)
+                if all_segs:
+                    try:
+                        try:
+                            from .diffusion import analyze_aimd_diffusion
+                        except ImportError:  # pragma: no cover
+                            from matcalc.agent_core.diffusion import analyze_aimd_diffusion
+                        fw = b.get("aimd_fit_window") or [0.2, 0.8]
+                        ev["diffusion"] = analyze_aimd_diffusion(
+                            all_segs,
+                            species=str(b["aimd_diffusion_species"]),
+                            timestep_fs=float(b.get("aimd_potim") or 1.0),
+                            temp_K=float(b.get("aimd_temp") or 300.0),
+                            dim=int(b.get("aimd_dim") or 3),
+                            fit_window=(float(fw[0]), float(fw[1])),
+                            carrier_charge=b.get("aimd_carrier_charge"),
+                            out_dir=collected,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        ev["diffusion"] = {
+                            "ok": False, "species": b.get("aimd_diffusion_species"),
+                            "error": f"{type(e).__name__}: {e}",
+                        }
 
         contcar_p = collected / "CONTCAR"
         contcar_path = str(contcar_p.resolve()) if contcar_p.is_file() and contcar_p.stat().st_size > 0 else None
@@ -1610,7 +1875,33 @@ class Engine:
         ev["outcar_sha256"] = _sha256_file(p)
         ev["existing_file_audit"] = True
         if b.get("stage") == "aimd" and isinstance(ev.get("aimd"), dict) and xdat_p.is_file():
-            ev["aimd"]["xdatcar_path"] = str(xdat_p.resolve())
+            xp_now = str(xdat_p.resolve())
+            ev["aimd"]["xdatcar_path"] = xp_now
+            if cls == "ok" and b.get("aimd_diffusion_species"):
+                all_segs = list(b.get("aimd_xdatcar_segments") or [])
+                if xp_now not in all_segs:
+                    all_segs.append(xp_now)
+                try:
+                    try:
+                        from .diffusion import analyze_aimd_diffusion
+                    except ImportError:  # pragma: no cover
+                        from matcalc.agent_core.diffusion import analyze_aimd_diffusion
+                    fw = b.get("aimd_fit_window") or [0.2, 0.8]
+                    ev["diffusion"] = analyze_aimd_diffusion(
+                        all_segs,
+                        species=str(b["aimd_diffusion_species"]),
+                        timestep_fs=float(b.get("aimd_potim") or 1.0),
+                        temp_K=float(b.get("aimd_temp") or 300.0),
+                        dim=int(b.get("aimd_dim") or 3),
+                        fit_window=(float(fw[0]), float(fw[1])),
+                        carrier_charge=b.get("aimd_carrier_charge"),
+                        out_dir=led.branch_dir(bid) / "existing_diffusion",
+                    )
+                except Exception as e:  # noqa: BLE001
+                    ev["diffusion"] = {
+                        "ok": False, "species": b.get("aimd_diffusion_species"),
+                        "error": f"{type(e).__name__}: {e}",
+                    }
         with led.edit() as s:
             bb = s["branches"][bid]
             bb["existing_outcar_audited"] = True
@@ -2055,22 +2346,56 @@ class Engine:
             }
 
         aimd_results: dict[str, dict[str, Any]] = {}
+        arr_buckets: dict[str, list[dict[str, Any]]] = {}
         for bid in st["branch_order"]:
             b = branches.get(bid)
             if not b or b.get("stage") != "aimd":
                 continue
             ev = b.get("verified_evidence") or b.get("last_evidence") or {}
             ainfo = dict(ev.get("aimd") or {})
+            diff_info = ev.get("diffusion") if isinstance(ev.get("diffusion"), dict) else None
+            t_beg = float(b.get("aimd_temp") or 300.0)
+            t_end = float(b["aimd_temp_end"]) if b.get("aimd_temp_end") is not None else t_beg
+            is_const_t = abs(t_beg - t_end) < 1e-3
             aimd_results[bid] = {
                 "branch_id": bid, "status": b.get("status"), "audit_class": b.get("audit_class"),
                 "completed_steps": int(b.get("aimd_completed_steps") or ainfo.get("total_steps") or 0),
                 "target_steps": int(b.get("aimd_steps") or ainfo.get("target_steps") or 0),
                 "resumes": int(b.get("aimd_resumes") or 0),
                 "mean_temp_K": ainfo.get("mean_temp_K"), "std_temp_K": ainfo.get("std_temp_K"),
-                "target_temp_K": b.get("aimd_temp"), "ensemble": b.get("aimd_ensemble", "nvt"),
+                "target_temp_K": b.get("aimd_temp"), "temp_end_K": t_end,
+                "is_constant_temp": is_const_t,
+                "ensemble": b.get("aimd_ensemble", "nvt"),
                 "potim_fs": b.get("aimd_potim", 1.0),
                 "xdatcar_segments": list(b.get("aimd_xdatcar_segments") or []),
+                "diffusion_species": b.get("aimd_diffusion_species"),
+                "diffusion": diff_info,
             }
+            if (
+                is_const_t
+                and b.get("status") in ("verified", "reused")
+                and diff_info
+                and diff_info.get("D_A2_per_ps") is not None
+                and float(diff_info["D_A2_per_ps"]) > 0
+                and diff_info.get("species")
+            ):
+                arr_buckets.setdefault(str(diff_info["species"]), []).append({
+                    **diff_info,
+                    "branch_id": bid,
+                    "temperature_K": t_beg,
+                })
+
+        arrhenius_results: dict[str, dict[str, Any]] = {}
+        if arr_buckets:
+            try:
+                from .diffusion import fit_arrhenius_campaign
+            except ImportError:  # pragma: no cover
+                from matcalc.agent_core.diffusion import fit_arrhenius_campaign
+            for sp_key, pts in sorted(arr_buckets.items()):
+                if len({round(float(p["temperature_K"]), 2) for p in pts}) >= 2:
+                    arrhenius_results[sp_key] = fit_arrhenius_campaign(
+                        pts, species=sp_key, out_dir=(led.dir if write else None),
+                    )
 
         bader_results: dict[str, dict[str, Any]] = {}
         for bid in st["branch_order"]:
@@ -2134,6 +2459,7 @@ class Engine:
             "failed_branches": failed_branches, "open_gates_count": len(open_gates),
             "open_gates": open_gates, "groups": groups, "equations": equations_out,
             "dos_results": dos_results, "aimd_results": aimd_results,
+            "arrhenius_results": arrhenius_results,
             "bader_results": bader_results, "neb_results": neb_results,
             "rows": rows,
             "generated_at": time.time(),
@@ -2405,17 +2731,39 @@ def _write_reports(rdir: Path, summary: dict[str, Any], st: dict[str, Any], writ
             )
     if summary.get("aimd_results"):
         lines += [
-            "", "## 分子动力学轨迹（AIMD）", "",
-            "| 分支 | 系综 | 状态 | 步数(完成/目标) | 续算次数 | 平均温度(K) | XDATCAR 段数 |",
-            "|---|---|---|---|---:|---:|---:|",
+            "", "## 分子动力学轨迹与离子输运（AIMD）", "",
+            "| 分支 | 系综 | 状态 | 步数(完成/目标) | 续算次数 | 平均温度(K) | XDATCAR 段数 | 物种 | D(cm²/s) | σ(mS/cm) | MSD R² |",
+            "|---|---|---|---|---:|---:|---:|---|---:|---:|---:|",
         ]
         for bid, ar in summary["aimd_results"].items():
             mt = "" if ar.get("mean_temp_K") is None else f"{ar['mean_temp_K']}"
+            diff = ar.get("diffusion") if isinstance(ar.get("diffusion"), dict) else {}
+            d_txt = "" if diff.get("D_cm2_per_s") is None else f"{float(diff['D_cm2_per_s']):.3e}"
+            s_txt = "" if diff.get("sigma_mS_per_cm") is None else f"{float(diff['sigma_mS_per_cm']):.4g}"
+            r2_txt = "" if diff.get("fit_R2") is None else f"{float(diff['fit_R2']):.3f}"
             lines.append(
                 f"| {bid} | {ar.get('ensemble')} | {ar.get('status')}/{ar.get('audit_class')} | "
                 f"{ar.get('completed_steps')}/{ar.get('target_steps')} | {ar.get('resumes')} | "
-                f"{mt} | {len(ar.get('xdatcar_segments') or [])} |"
+                f"{mt} | {len(ar.get('xdatcar_segments') or [])} | {diff.get('species') or ''} | "
+                f"{d_txt} | {s_txt} | {r2_txt} |"
             )
+    if summary.get("arrhenius_results"):
+        lines += [
+            "", "## 多温 Arrhenius 激活能与室温电导率外推", "",
+            "| 物种 | 温度点数 | Ea(eV) | D0(cm²/s) | R² | D@300K(cm²/s) | σ@300K(mS/cm) | 高置信 |",
+            "|---|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        for sp, arr in summary["arrhenius_results"].items():
+            if not isinstance(arr, dict) or not arr.get("ok"):
+                continue
+            lines.append(
+                f"| {sp} | {arr.get('distinct_temps_count')} | {arr.get('Ea_eV')} | "
+                f"{arr.get('D0_cm2_per_s')} | {arr.get('fit_R2')} | "
+                f"{arr.get('D_extrap_cm2_per_s')} | {arr.get('sigma_extrap_mS_per_cm')} | "
+                f"{'✓' if arr.get('high_confidence') else '⚠️'} |"
+            )
+            for w in (arr.get("warnings") or []):
+                lines.append(f"- ⚠️ `{sp}`: {w}")
     if summary.get("bader_results"):
         lines += [
             "", "## Bader 电荷转移结果（Δq = ZVAL − n_Bader，正为失电子）", "",

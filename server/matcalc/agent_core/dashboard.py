@@ -97,6 +97,15 @@ def _summarize_run_dir(project: str, task_id: Optional[str], run_id: str, rdir: 
             uri = _img_data_uri(nr.get("profile_png"))
             if uri:
                 plots.append({"label": f"NEB · {bid}", "uri": uri})
+        for bid, ar in (summ.get("aimd_results") or {}).items():
+            diff = ar.get("diffusion") or {}
+            uri = _img_data_uri(diff.get("msd_png")) if isinstance(diff, dict) else None
+            if uri:
+                plots.append({"label": f"MSD · {bid}", "uri": uri})
+        for sp, arr in (summ.get("arrhenius_results") or {}).items():
+            uri = _img_data_uri(arr.get("arrhenius_png")) if isinstance(arr, dict) else None
+            if uri:
+                plots.append({"label": f"Arrhenius · {sp}", "uri": uri})
 
     groups_compact = {
         k: {
@@ -130,6 +139,7 @@ def _summarize_run_dir(project: str, task_id: Optional[str], run_id: str, rdir: 
         "groups": groups_compact,
         "dos_results": summ.get("dos_results") or {},
         "aimd_results": summ.get("aimd_results") or {},
+        "arrhenius_results": summ.get("arrhenius_results") or {},
         "bader_results": summ.get("bader_results") or {},
         "neb_results": summ.get("neb_results") or {},
         "plots": plots,
@@ -263,13 +273,36 @@ def render_dashboard_html(data: dict[str, Any]) -> str:
             )
             ext_blocks.append(f"<h4>DOS</h4><table><thead><tr><th>分支</th><th>带隙(eV)</th><th>E_F(eV)</th><th>vasprun</th></tr></thead><tbody>{drows}</tbody></table>")
         if r["aimd_results"]:
-            arows = "".join(
-                f"<tr><td><code>{_esc(bid)}</code></td><td>{_esc(a.get('ensemble'))}</td>"
-                f"<td class='num'>{_esc(a.get('completed_steps'))}/{_esc(a.get('target_steps'))}</td>"
-                f"<td class='num'>{_esc(a.get('mean_temp_K'))}</td><td class='num'>{len(a.get('xdatcar_segments') or [])}</td></tr>"
-                for bid, a in r["aimd_results"].items()
+            arows_list = []
+            for bid, a in r["aimd_results"].items():
+                diff = a.get("diffusion") if isinstance(a.get("diffusion"), dict) else {}
+                d_txt = "" if diff.get("D_cm2_per_s") is None else f"{float(diff['D_cm2_per_s']):.2e}"
+                s_txt = "" if diff.get("sigma_mS_per_cm") is None else f"{float(diff['sigma_mS_per_cm']):.3g}"
+                arows_list.append(
+                    f"<tr><td><code>{_esc(bid)}</code></td><td>{_esc(a.get('ensemble'))}</td>"
+                    f"<td class='num'>{_esc(a.get('completed_steps'))}/{_esc(a.get('target_steps'))}</td>"
+                    f"<td class='num'>{_esc(a.get('mean_temp_K'))}</td><td class='num'>{len(a.get('xdatcar_segments') or [])}</td>"
+                    f"<td class='num'>{_esc(d_txt)}</td><td class='num'>{_esc(s_txt)}</td></tr>"
+                )
+            ext_blocks.append(
+                "<h4>AIMD</h4><table><thead><tr><th>分支</th><th>系综</th><th>步数</th><th>平均温度(K)</th>"
+                f"<th>轨迹段</th><th>D(cm²/s)</th><th>σ(mS/cm)</th></tr></thead><tbody>{''.join(arows_list)}</tbody></table>"
             )
-            ext_blocks.append(f"<h4>AIMD</h4><table><thead><tr><th>分支</th><th>系综</th><th>步数</th><th>平均温度(K)</th><th>轨迹段</th></tr></thead><tbody>{arows}</tbody></table>")
+        if r.get("arrhenius_results"):
+            arr_rows = []
+            for sp, arr in r["arrhenius_results"].items():
+                if not isinstance(arr, dict) or not arr.get("ok"):
+                    continue
+                arr_rows.append(
+                    f"<tr><td><code>{_esc(sp)}</code></td><td class='num'>{_esc(arr.get('distinct_temps_count'))}</td>"
+                    f"<td class='num'>{_esc(arr.get('Ea_eV'))}</td><td class='num'>{_esc(arr.get('fit_R2'))}</td>"
+                    f"<td class='num'>{_esc(arr.get('sigma_extrap_mS_per_cm'))}</td></tr>"
+                )
+            if arr_rows:
+                ext_blocks.append(
+                    "<h4>Arrhenius</h4><table><thead><tr><th>物种</th><th>温度点</th><th>Ea(eV)</th>"
+                    f"<th>R²</th><th>σ@300K(mS/cm)</th></tr></thead><tbody>{''.join(arr_rows)}</tbody></table>"
+                )
         if r["bader_results"]:
             brows_list = []
             for bid, b in r["bader_results"].items():

@@ -166,6 +166,17 @@ def collect_verified_numbers(summary: dict[str, Any]) -> list[float]:
         for key in ("completed_steps", "target_steps", "mean_temp_K", "std_temp_K", "target_temp_K", "potim_fs"):
             if ar.get(key) is not None:
                 verified.add(float(ar[key]))
+        diff = ar.get("diffusion") or {}
+        if isinstance(diff, dict):
+            for key in ("n_ions", "total_time_ps", "fit_R2", "msd_last_A2", "D_A2_per_ps",
+                        "D_cm2_per_s", "D_m2_per_s", "sigma_mS_per_cm", "sigma_S_per_m"):
+                if diff.get(key) is not None:
+                    verified.add(float(diff[key]))
+    for arr in (summary.get("arrhenius_results") or {}).values():
+        for key in ("points_count", "distinct_temps_count", "Ea_eV", "D0_A2_per_ps", "D0_cm2_per_s",
+                    "fit_R2", "extrap_temp_K", "D_extrap_cm2_per_s", "sigma_extrap_mS_per_cm"):
+            if arr.get(key) is not None:
+                verified.add(float(arr[key]))
     for br in (summary.get("bader_results") or {}).values():
         for key in ("energy_eV", "n_atoms", "total_electrons", "vacuum_charge", "total_dq_sum"):
             if br.get(key) is not None:

@@ -814,6 +814,8 @@ class SimulatedBackend:
         self.timeout_once_dirs = set(timeout_once_dirs or set())
         self.timeout_seen: set[str] = set()
         self.submitted_remote_dirs: list[str] = []
+        self._aimd_frame_cursor: dict[str, int] = {}
+        self._aimd_init_state: dict[str, Any] = {}
 
     def script_name(self, node_cfg: dict[str, Any]) -> str:
         return _job_script_name(node_cfg)
@@ -942,7 +944,17 @@ class SimulatedBackend:
                     (staging / fn).write_bytes(rfs[fn])
             if int(job.get("attempt", 1)) >= 1 and job["stage"] in ("relax", "aimd"):
                 pos = (rfs.get("POSCAR") or b"").decode("utf-8", "replace")
-                (staging / "CONTCAR").write_text(_perturbed_contcar(pos, job["branch_id"]), encoding="utf-8")
+                cc_txt = _perturbed_contcar(pos, job["branch_id"])
+                outcome_cc = job.get("outcome") or {}
+                if job["stage"] == "aimd" and outcome_cc.get("with_velocities"):
+                    cc_lines = [ln.strip() for ln in cc_txt.splitlines() if ln.strip()]
+                    nat_cc = sum(int(x) for x in cc_lines[6].split()) if len(cc_lines) >= 7 else 2
+                    vel_blk = "\n" + "\n".join(
+                        f"  {0.001*(k+1):.8f}  {-0.0005*(k+1):.8f}  {0.0008*(k+1):.8f}"
+                        for k in range(nat_cc)
+                    ) + "\n"
+                    cc_txt = cc_txt.rstrip("\n") + "\n" + vel_blk
+                (staging / "CONTCAR").write_text(cc_txt, encoding="utf-8")
             if job["stage"] == "aimd" or stage == "aimd":
                 outcome = job.get("outcome") or {}
                 inc_txt = (rfs.get("INCAR") or b"").decode("utf-8", "replace")
@@ -950,14 +962,57 @@ class SimulatedBackend:
                 nsw_in = int(float(inc_kv.get("NSW", "10").split()[0]))
                 n_md = int(outcome.get("md_steps_done", nsw_in))
                 t_md = float(outcome.get("md_temp_K", float(inc_kv.get("TEBEG", "300"))))
+                potim_fs = float(inc_kv.get("POTIM", "1.0").split()[0])
                 osz_lines = [f"  {i} T=  {t_md:6.1f} E= -28.00000 F= -28.00000 E0= -28.00000 EK= 0.10" for i in range(1, n_md + 1)]
                 (staging / "OSZICAR").write_text("\n".join(osz_lines) + "\n", encoding="utf-8")
-                pos_lines = (rfs.get("POSCAR") or b"").decode("utf-8", "replace").splitlines()
+                pos_str = (rfs.get("POSCAR") or b"").decode("utf-8", "replace")
+                pos_lines = pos_str.splitlines()
                 hdr = "\n".join(pos_lines[:7]) + "\n"
                 nat = sum(int(x) for x in pos_lines[6].split()) if len(pos_lines) >= 7 else 2
-                coord_blk = "\n".join("  0.00000000  0.00000000  0.00000000" for _ in range(nat)) + "\n"
-                frames = "".join(f"Direct configuration= {i}\n{coord_blk}" for i in range(1, n_md + 1))
-                (staging / "XDATCAR").write_text(hdr + frames, encoding="utf-8")
+                if outcome.get("diff_D_A2_ps") is not None:
+                    import math as _math
+                    import numpy as _np
+                    from pymatgen.io.vasp import Poscar as _Poscar
+                    d_target = float(outcome["diff_D_A2_ps"])
+                    dim_d = int(outcome.get("diff_dim", 3))
+                    bid_key = job["branch_id"]
+                    if bid_key not in self._aimd_init_state:
+                        p_obj = _Poscar.from_str(pos_str)
+                        st_obj = p_obj.structure
+                        lat_mat = _np.asarray(st_obj.lattice.matrix, dtype=float)
+                        lat_inv = _np.linalg.inv(lat_mat)
+                        f0 = _np.asarray(st_obj.frac_coords, dtype=float)
+                        labs = [s.specie.symbol for s in st_obj]
+                        self._aimd_init_state[bid_key] = (f0, lat_inv, labs)
+                    f0, lat_inv, labs = self._aimd_init_state[bid_key]
+                    mob_sp = str(outcome.get("diff_species") or labs[0])
+                    dt_ps = potim_fs / 1000.0
+                    g0 = self._aimd_frame_cursor.get(bid_key, 0)
+                    frame_chunks: list[str] = []
+                    for step_idx in range(n_md):
+                        g = g0 + step_idx
+                        r_mag = _math.sqrt(max(0.0, 2.0 * dim_d * d_target * (g * dt_ps)))
+                        fc_now = f0.copy()
+                        for a_idx, el_s in enumerate(labs):
+                            if el_s == mob_sp:
+                                if dim_d == 1:
+                                    u_vec = _np.array([1.0 if a_idx % 2 == 0 else -1.0, 0.0, 0.0])
+                                elif dim_d == 2:
+                                    ang = 2.0 * _math.pi * (a_idx + 1) / max(1, len(labs))
+                                    u_vec = _np.array([_math.cos(ang), _math.sin(ang), 0.0])
+                                else:
+                                    v_raw = _np.array([1.0 + (a_idx % 3) * 0.3, 0.7 - (a_idx % 2) * 1.4, 0.5 + (a_idx % 4) * 0.25])
+                                    u_vec = v_raw / float(_np.linalg.norm(v_raw))
+                                df = (r_mag * u_vec) @ lat_inv
+                                fc_now[a_idx] = (f0[a_idx] + df) % 1.0
+                        c_blk = "\n".join(f"  {row[0]:.8f}  {row[1]:.8f}  {row[2]:.8f}" for row in fc_now) + "\n"
+                        frame_chunks.append(f"Direct configuration= {step_idx + 1}\n{c_blk}")
+                    self._aimd_frame_cursor[bid_key] = g0 + n_md
+                    (staging / "XDATCAR").write_text(hdr + "".join(frame_chunks), encoding="utf-8")
+                else:
+                    coord_blk = "\n".join("  0.00000000  0.00000000  0.00000000" for _ in range(nat)) + "\n"
+                    frames = "".join(f"Direct configuration= {i}\n{coord_blk}" for i in range(1, n_md + 1))
+                    (staging / "XDATCAR").write_text(hdr + frames, encoding="utf-8")
             if job["stage"] == "dos" or stage == "dos":
                 import json as _json
                 outcome = job.get("outcome") or {}
