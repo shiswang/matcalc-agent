@@ -49,6 +49,31 @@ MP_POTCAR_MAP: dict[str, str] = {
     "Si": "Si", "P": "P", "S": "S", "Cl": "Cl",
 }
 
+# docs/赝势与U值准则.md §1.4 & pymatgen MPScanRelaxSet：r2SCAN (PBE PAW v54) 差异映射
+MP_R2SCAN_POTCAR_MAP: dict[str, str] = {
+    **MP_POTCAR_MAP,
+    "W": "W_sv",
+    "Po": "Po_d",
+    "Fr": "Fr_sv",
+    "Ra": "Ra_sv",
+    "Rn": "Rn",
+    "At": "At",
+    "Am": "Am",
+    "Cm": "Cm",
+    "Cf": "Cf",
+}
+
+# Materials Project 官方倒空间体积密度标准（Å⁻³，对照 pymatgen MPRelaxSet/MPStaticSet/MPDOS）
+MP_STAGE_RECIPROCAL_DENSITY: dict[str, float] = {
+    "relax": 64.0,
+    "static": 100.0,
+    "bader": 100.0,
+    "dos": 200.0,
+    "neb": 64.0,
+}
+
+KPOINTS_MODES = {"auto", "mp", "density"}
+
 F_ELEMENTS = {
     "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu",
     "Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm",
@@ -106,7 +131,9 @@ def validate_solver_value(key: str, value: Any) -> Any:
     return v
 
 
-def default_potcar_name(element: str) -> str:
+def default_potcar_name(element: str, scheme: str = "GGA") -> str:
+    if str(scheme).lower().startswith("r2scan"):
+        return MP_R2SCAN_POTCAR_MAP.get(element, element)
     return MP_POTCAR_MAP.get(element, element)
 
 
@@ -126,6 +153,9 @@ class ProtocolContract:
     ldau_l: dict[str, int] = field(default_factory=dict)
     kpoints_grid: Optional[list[int]] = None
     kpoint_density: float = 0.04
+    kpoints_mode: str = "auto"
+    mp_reciprocal_density: Optional[float] = None
+    kspacing: Optional[float] = None
     ispin: int = 2
     magmom: dict[str, float] = field(default_factory=dict)
     extra_incar: dict[str, Any] = field(default_factory=dict)
@@ -142,8 +172,13 @@ class ProtocolContract:
         obj.magmom = {str(k): float(v) for k, v in (obj.magmom or {}).items()}
         obj.ldau_l = {str(k): int(v) for k, v in (obj.ldau_l or {}).items()}
         obj.potcar = {str(k): str(v) for k, v in (obj.potcar or {}).items()}
+        obj.kpoints_mode = str(obj.kpoints_mode or "auto").strip().lower()
         if obj.kpoints_grid is not None:
             obj.kpoints_grid = [int(x) for x in obj.kpoints_grid]
+        if obj.mp_reciprocal_density is not None:
+            obj.mp_reciprocal_density = float(obj.mp_reciprocal_density)
+        if obj.kspacing is not None:
+            obj.kspacing = float(obj.kspacing)
         return obj
 
     def to_dict(self) -> dict[str, Any]:
@@ -167,6 +202,7 @@ class ProtocolContract:
         d = self.to_dict()
         if mode == "molecule":
             d["kpoints_grid"] = [1, 1, 1]
+            d["kspacing"] = None
             d["ismear"] = 0
             d["sigma"] = 0.01
             d["u_map"] = {}
@@ -174,23 +210,50 @@ class ProtocolContract:
             d["u_source"] = "none"
         if is_ref and branch.get("ref_kpoints_grid") is not None:
             d["kpoints_grid"] = [int(x) for x in branch["ref_kpoints_grid"]]
+            d["kspacing"] = None
         if is_ref and branch.get("ref_ismear") is not None:
             d["ismear"] = int(branch["ref_ismear"])
         if is_ref and branch.get("ref_sigma") is not None:
             d["sigma"] = float(branch["ref_sigma"])
         if has_dos_k:
             d["kpoints_grid"] = [int(x) for x in branch["dos_kpoints_grid"]]
+            d["kspacing"] = None
         return ProtocolContract.from_dict(d)
+
+    def effective_kspacing(self, stage: str = "relax") -> Optional[float]:
+        """返回生效的 VASP KSPACING (Å⁻¹)；若显式指定 kpoints_grid 或为 aimd 则返回 None。"""
+        if self.kpoints_grid is not None or stage == "aimd":
+            return None
+        if self.kspacing is not None:
+            return float(self.kspacing)
+        if self.align_mp and str(self.scheme).lower().startswith("r2scan") and self.kpoints_mode in ("auto", "mp"):
+            return 0.22
+        return None
+
+    def uses_kspacing(self, stage: str = "relax") -> bool:
+        return self.effective_kspacing(stage) is not None
+
+    def uses_mp_kpoints(self) -> bool:
+        """是否按 Materials Project 倒空间体积密度标准（Kpoints.automatic_density_by_vol）生成 KPOINTS。"""
+        if self.kpoints_grid is not None or self.uses_kspacing():
+            return False
+        return self.kpoints_mode == "mp" or (self.kpoints_mode == "auto" and bool(self.align_mp))
+
+    def mp_density_for_stage(self, stage: str = "relax") -> float:
+        if self.mp_reciprocal_density is not None:
+            return float(self.mp_reciprocal_density)
+        return float(MP_STAGE_RECIPROCAL_DENSITY.get(stage, 64.0))
 
     def resolved_potcar(self) -> dict[str, str]:
         merged: dict[str, str] = {}
-        keys = set(MP_POTCAR_MAP) | set(self.potcar)
+        base_map = MP_R2SCAN_POTCAR_MAP if str(self.scheme).lower().startswith("r2scan") else MP_POTCAR_MAP
+        keys = set(base_map) | set(self.potcar)
         for el in sorted(keys):
-            merged[el] = self.potcar.get(el) or default_potcar_name(el)
+            merged[el] = self.potcar.get(el) or default_potcar_name(el, self.scheme)
         return merged
 
     def potcar_for(self, element: str) -> str:
-        return self.potcar.get(element) or default_potcar_name(element)
+        return self.potcar.get(element) or default_potcar_name(element, self.scheme)
 
     def l_channel_for(self, element: str) -> int:
         if element in self.ldau_l:
@@ -225,11 +288,18 @@ class ProtocolContract:
             if self.l_channel_for(el) != -1
         }
         lmax_mix = 6 if any(v == 3 for v in l_norm.values()) else 4
-        k_spec: Any = (
-            [int(x) for x in self.kpoints_grid]
-            if self.kpoints_grid is not None
-            else ["density", round(float(self.kpoint_density), 6)]
-        )
+        eff_ks = self.effective_kspacing()
+        if self.kpoints_grid is not None:
+            k_spec: Any = [int(x) for x in self.kpoints_grid]
+        elif eff_ks is not None:
+            k_spec = ["kspacing", round(float(eff_ks), 6)]
+        elif self.uses_mp_kpoints():
+            k_spec = [
+                "mp_vol",
+                round(float(self.mp_reciprocal_density), 4) if self.mp_reciprocal_density is not None else "stage_default",
+            ]
+        else:
+            k_spec = ["density", round(float(self.kpoint_density), 6)]
         payload = {
             "scheme": self.scheme,
             "align_mp": bool(self.align_mp),
@@ -263,6 +333,21 @@ class ProtocolContract:
             out.append(make_finding("error", "SCHEME_INVALID", f"scheme 须为 GGA 或 r2SCAN，收到 {self.scheme!r}"))
         if self.ismear not in (-5, -1, 0, 1):
             out.append(make_finding("warn", "ISMEAR_UNUSUAL", f"ISMEAR={self.ismear} 非典型取值，请确认体系类型"))
+        if self.kpoints_mode not in KPOINTS_MODES:
+            out.append(make_finding("error", "KPOINTS_MODE_INVALID",
+                                   f"kpoints_mode 须为 auto / mp / density，收到 {self.kpoints_mode!r}"))
+        if self.mp_reciprocal_density is not None:
+            if not math.isfinite(float(self.mp_reciprocal_density)) or float(self.mp_reciprocal_density) <= 0:
+                out.append(make_finding("error", "MP_RECIPROCAL_DENSITY_INVALID",
+                                       f"mp_reciprocal_density 须为正有限数，收到 {self.mp_reciprocal_density!r}"))
+        if self.kspacing is not None:
+            ks = float(self.kspacing)
+            if not math.isfinite(ks) or not (0.05 <= ks <= 2.0):
+                out.append(make_finding("error", "KSPACING_INVALID",
+                                       f"kspacing 须在 [0.05, 2.0] Å⁻¹ 范围内，收到 {self.kspacing!r}"))
+            elif self.align_mp and str(self.scheme).lower().startswith("r2scan") and not (0.18 <= ks <= 0.50):
+                out.append(make_finding("warn", "MP_R2SCAN_KSPACING_UNUSUAL",
+                                       f"MP r2SCAN 常规 KSPACING 在 0.22–0.44 Å⁻¹，当前为 {ks}"))
         if not (0.005 <= float(self.kpoint_density) <= 1.0):
             out.append(make_finding("warn", "KPOINT_DENSITY_UNUSUAL", f"kpoint_density={self.kpoint_density} 超出常见范围"))
         if self.kpoints_grid is not None:
@@ -316,7 +401,7 @@ class ProtocolContract:
         elements = list(species_order) if species_order is not None else sorted(set(self.potcar) | set(self.u_map))
         for el in elements:
             variant = self.potcar_for(el)
-            mp_def = default_potcar_name(el)
+            mp_def = default_potcar_name(el, self.scheme)
             if variant.endswith("_h"):
                 out.append(make_finding("error", "POTCAR_HARD_VARIANT_FORBIDDEN", f"{el} 使用 _h 硬赝势 {variant}（易出 ghost state）"))
             if el == "Yb" and variant == "Yb_2":

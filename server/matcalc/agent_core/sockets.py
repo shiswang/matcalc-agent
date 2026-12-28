@@ -148,12 +148,18 @@ def collect_verified_numbers(summary: dict[str, Any]) -> list[float]:
     verified: set[float] = set()
     c = summary.get("contract") or {}
     if isinstance(c, dict):
-        for key in ("encut", "ismear", "sigma", "ivdw", "ediff", "ediffg", "kspacing", "ispin"):
+        for key in ("encut", "ismear", "sigma", "ivdw", "ediff", "ediffg", "kspacing", "mp_reciprocal_density", "ispin"):
             if c.get(key) is not None:
                 val = float(c[key])
                 verified.add(val)
                 if key == "ediffg":
                     verified.add(abs(val))
+        if str(c.get("scheme", "")).lower().startswith("r2scan") and c.get("align_mp") and c.get("kpoints_grid") is None and c.get("kspacing") is None:
+            verified.add(0.22)
+        if c.get("kpoints_grid") is None and c.get("kspacing") is None and (
+            c.get("kpoints_mode") == "mp" or (c.get("kpoints_mode", "auto") == "auto" and c.get("align_mp"))
+        ):
+            verified.update({64.0, 100.0, 200.0})
         for k_int in (c.get("kpoints_grid") or []):
             if k_int is not None:
                 verified.add(float(k_int))

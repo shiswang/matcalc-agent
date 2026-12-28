@@ -67,6 +67,13 @@ def _draft_grounded_methods_zh(st: dict[str, Any], summary: dict[str, Any],
     if contract.kpoints_grid:
         kg = contract.kpoints_grid
         p1 += f" 布里渊区采用以 Gamma 点为中心的 {kg[0]} × {kg[1]} × {kg[2]} k 点网格采样。"
+    elif contract.effective_kspacing() is not None:
+        p1 += f" 布里渊区采样按 VASP KSPACING = {contract.effective_kspacing():g} Å⁻¹（Gamma 中心）自动生成。"
+    elif contract.uses_mp_kpoints():
+        if contract.mp_reciprocal_density is not None:
+            p1 += f" 布里渊区采用 Materials Project 倒空间体积密度标准（{contract.mp_reciprocal_density:g} Å⁻³）自动生成 k 点网格。"
+        else:
+            p1 += " 布里渊区采用 Materials Project 倒空间体积密度标准（弛豫 64 Å⁻³、静态 100 Å⁻³）自动生成 k 点网格。"
     if contract.ivdw:
         vdw_zh = _IVDW_NAMES_ZH.get(int(contract.ivdw), "范德华色散修正")
         p1 += f" 弱相互作用采用 {vdw_zh}（IVDW = {int(contract.ivdw)}）。"
@@ -141,6 +148,13 @@ def _draft_grounded_methods_en(st: dict[str, Any], summary: dict[str, Any],
     if contract.kpoints_grid:
         kg = contract.kpoints_grid
         p1 += f" Brillouin-zone integration used a Gamma-centered {kg[0]} × {kg[1]} × {kg[2]} k-point mesh."
+    elif contract.effective_kspacing() is not None:
+        p1 += f" Brillouin-zone sampling was controlled via VASP KSPACING = {contract.effective_kspacing():g} Å⁻¹ (Gamma-centered)."
+    elif contract.uses_mp_kpoints():
+        if contract.mp_reciprocal_density is not None:
+            p1 += f" Brillouin-zone integration used the Materials Project reciprocal-volume density scheme ({contract.mp_reciprocal_density:g} Å⁻³)."
+        else:
+            p1 += " Brillouin-zone integration used the Materials Project reciprocal-volume density scheme (64 Å⁻³ for relaxation and 100 Å⁻³ for static evaluations)."
     if contract.ivdw:
         vdw_en = _IVDW_NAMES_EN.get(int(contract.ivdw), "van der Waals dispersion correction")
         p1 += f" Long-range dispersion interactions were included via the {vdw_en} (IVDW = {int(contract.ivdw)})."
@@ -283,7 +297,7 @@ def export_reproducibility_bundle(
         f"- 交换关联泛函: `{contract.scheme}` | 对接 MP 标准: `{contract.align_mp}`",
         f"- 截断能 `ENCUT`: `{contract.encut} eV` | `ISMEAR`: `{contract.ismear}` | `SIGMA`: `{contract.sigma} eV`",
         f"- `EDIFF`: `{contract.ediff}` | `IVDW`: `{contract.ivdw}` | `ISPIN`: `{contract.ispin}`",
-        f"- `kpoints_grid`: `{contract.kpoints_grid}` | `u_source`: `{contract.u_source}`",
+        f"- `kpoints_grid`: `{contract.kpoints_grid}` | `kpoints_mode`: `{contract.kpoints_mode}` | `KSPACING`: `{contract.effective_kspacing()}` | `u_source`: `{contract.u_source}`",
         "",
         "## 元素赝势与有效 U 值（原始 POTCAR 因版权不随包分发，仅记录反解 TITEL）", "",
         "| 元素 | 契约赝势变体 | U_eff (eV) | LDAUL |",

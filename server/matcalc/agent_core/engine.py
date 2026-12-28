@@ -1327,7 +1327,9 @@ class Engine:
                                   overrides=b.get("overrides") or {}, counts=b.get("counts"),
                                   stage_params=stage_params)
         (target_dir / "INCAR").write_text(incar_text, encoding="utf-8", newline="\n")
-        (target_dir / "KPOINTS").write_text(render_kpoints(b_contract, pos_text, b["stage"]), encoding="utf-8", newline="\n")
+        kpts_text = render_kpoints(b_contract, pos_text, b["stage"])
+        if kpts_text:
+            (target_dir / "KPOINTS").write_text(kpts_text, encoding="utf-8", newline="\n")
 
         scheduler = str(node_cfg.get("scheduler", "slurm")).lower()
         script_name = self.backend.script_name(node_cfg) if hasattr(self.backend, "script_name") else (

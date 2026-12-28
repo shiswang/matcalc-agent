@@ -114,3 +114,89 @@ def test_render_incar_expands_magmom_and_rejects_physics_override():
 
 def test_render_kpoints_explicit_grid_and_density():
     assert "5 5 1" in render_kpoints(ProtocolContract(kpoints_grid=[5, 5, 1]), "unused", "relax")
+
+
+def test_mp_standard_kpoints_r2scan_potcar_kspacing_and_bundle(tmp_path, monkeypatch):
+    """对齐 Materials Project 官方标准：GGA/r2SCAN 赝势映射、分阶段 MP 倒空间体积密度 KPOINTS、r2SCAN KSPACING 与只读归档接地。"""
+    from pymatgen.core import Lattice, Structure
+    from server.matcalc.agent_core import (
+        Engine,
+        MP_R2SCAN_POTCAR_MAP,
+        export_reproducibility_bundle,
+    )
+    from server.matcalc.agent_core.backends import SimulatedBackend
+    from server.matcalc.agent_core.ledger import RunLedger
+    from server.matcalc.agent_core.verify import audit_input_set
+    from server.matcalc.structures import _to_vasp5_poscar
+
+    monkeypatch.setenv("MATCALC_OUTPUTS_DIR", str(tmp_path))
+
+    # 1. r2SCAN 赝势差异映射（W: GGA->W_pv, r2SCAN->W_sv）
+    assert MP_R2SCAN_POTCAR_MAP["W"] == "W_sv"
+    assert ProtocolContract(scheme="GGA").potcar_for("W") == "W_pv"
+    assert ProtocolContract(scheme="r2SCAN").potcar_for("W") == "W_sv"
+    c_scan_w = ProtocolContract(scheme="r2SCAN", align_mp=True, encut=680, u_map={"W": 6.20}, u_source="mp_official")
+    assert not [f for f in c_scan_w.validate(species_order=["W", "O"]) if f.severity == "error"]
+
+    # 2. MP GGA 自动 KPOINTS：relax=64 / static=100 / dos=200 Å⁻³，六方自动 Gamma
+    st_nacl = Structure.from_spacegroup("Fm-3m", Lattice.cubic(5.64), ["Na", "Cl"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    pos_nacl = _to_vasp5_poscar(st_nacl)
+    c_mp = ProtocolContract(align_mp=True, encut=520, u_map={}, u_source="none", ispin=1)
+    assert c_mp.uses_mp_kpoints() is True
+    assert "4 4 4" in render_kpoints(c_mp, pos_nacl, "relax")
+    assert "5 5 5" in render_kpoints(c_mp, pos_nacl, "static")
+    assert "6 6 6" in render_kpoints(c_mp, pos_nacl, "dos")
+
+    st_hex = Structure.from_spacegroup("P6_3/mmc", Lattice.hexagonal(3.0, 11.0), ["Na", "O"], [[0, 0, 0], [1 / 3, 2 / 3, 0.25]])
+    k_hex = render_kpoints(c_mp, _to_vasp5_poscar(st_hex), "relax")
+    assert "Gamma" in k_hex and "8 8 2" in k_hex
+
+    # 改 mp_reciprocal_density 改变物理指纹
+    c_mp_dense = ProtocolContract(align_mp=True, encut=520, mp_reciprocal_density=120.0, u_map={}, u_source="none", ispin=1)
+    assert c_mp_dense.physics_fingerprint() != c_mp.physics_fingerprint()
+
+    # 3. MP r2SCAN 自动切 KSPACING=0.22 + METAGGA=R2SCAN + LASPH=.TRUE.，且不写 KPOINTS 文件；分子参考态则清 KSPACING 写 1x1x1 Gamma
+    c_r2 = ProtocolContract(scheme="r2SCAN", align_mp=True, encut=680, ismear=0, sigma=0.05, ispin=1)
+    assert c_r2.uses_kspacing("relax") is True and c_r2.effective_kspacing("relax") == 0.22
+    assert render_kpoints(c_r2, pos_nacl, "relax") == ""
+    inc_r2 = render_incar(c_r2, ["Na", "Cl"], "relax")
+    assert "METAGGA = R2SCAN" in inc_r2 and "LASPH = .TRUE." in inc_r2
+    assert "KSPACING = 0.22" in inc_r2 and "KGAMMA = .TRUE." in inc_r2
+
+    # 完整端到端 Engine 运行 + 输入审计 + 冲突拦截 + export-bundle 双语接地
+    o2_pos = _to_vasp5_poscar(Structure(Lattice.cubic(15.0), ["O", "O"], [[0.5, 0.5, 0.46], [0.5, 0.5, 0.54]]))
+    eng = Engine(backend=SimulatedBackend(energy_table={"bulk": -28.6, "bulk__static": -28.75, "O2_ref": -9.85}))
+    spec = {
+        "project": "proj_mp_r2", "task_id": "t_r2", "node": "simnode", "auto_submit": True,
+        "contract": {
+            "name": "mp_r2scan_demo", "scheme": "r2SCAN", "align_mp": True,
+            "encut": 680, "ismear": 0, "sigma": 0.05, "ivdw": 11,
+            "u_map": {}, "u_source": "none", "ispin": 1,
+        },
+        "branches": [
+            {"id": "bulk", "group": "g", "stage": "relax", "want_static": True, "poscar_text": pos_nacl},
+            {"id": "O2_ref", "group": "g", "stage": "static", "want_static": False,
+             "is_reference": True, "reference_mode": "molecule", "coeff": 0.5, "poscar_text": o2_pos},
+        ],
+    }
+    st = eng.init_run(spec)
+    wake = eng.run_loop("proj_mp_r2", st["run_id"], poll_interval=0, task_id="t_r2")
+    assert wake["reason"] == "done" and wake["complete"] is True
+
+    led = RunLedger("proj_mp_r2", st["run_id"], task_id="t_r2")
+    bulk_in = led.branch_dir("bulk") / "a1" / "input"
+    assert not (bulk_in / "KPOINTS").exists()  # r2SCAN 用 KSPACING，不写 KPOINTS
+    assert "KSPACING = 0.22" in (bulk_in / "INCAR").read_text(encoding="utf-8")
+    o2_in = led.branch_dir("O2_ref") / "a1" / "input"
+    assert (o2_in / "KPOINTS").is_file() and "1 1 1" in (o2_in / "KPOINTS").read_text(encoding="utf-8")
+    assert "KSPACING" not in (o2_in / "INCAR").read_text(encoding="utf-8")
+
+    # 人工混入 KPOINTS 与 KSPACING 共存时，audit_input_set 必须拦截
+    (bulk_in / "KPOINTS").write_text("bad\n0\nGamma\n2 2 2\n0 0 0\n", encoding="utf-8")
+    f_conflict = audit_input_set(bulk_in, c_r2, ["Na", "Cl"], "relax", require_local_potcar=False)
+    assert any(f.code == "INPUT_KPOINTS_CONFLICTS_KSPACING" for f in f_conflict)
+    (bulk_in / "KPOINTS").unlink()
+
+    eb = export_reproducibility_bundle("proj_mp_r2", st["run_id"], task_id="t_r2")
+    assert eb["ok"] is True and eb["grounding_check"]["ok"] is True
+    assert "KSPACING = 0.22" in (led.dir / "repro_bundle" / "methods_zh.md").read_text(encoding="utf-8")

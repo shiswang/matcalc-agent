@@ -263,11 +263,16 @@ def audit_input_set(input_dir: os.PathLike | str, contract: ProtocolContract,
                     node_cfg: Optional[dict[str, Any]] = None) -> list[Finding]:
     d = Path(input_dir)
     out: list[Finding] = []
-    for fn in ("INCAR", "KPOINTS", "POSCAR"):
+    use_ks = contract.uses_kspacing(stage)
+    req_files = ("INCAR", "POSCAR") if use_ks else ("INCAR", "KPOINTS", "POSCAR")
+    for fn in req_files:
         if not (d / fn).is_file():
             out.append(make_finding("error", "INPUT_FILE_MISSING", f"缺少输入文件 {fn}", path=str(d / fn)))
     if out:
         return out
+    if use_ks and (d / "KPOINTS").is_file():
+        out.append(make_finding("error", "INPUT_KPOINTS_CONFLICTS_KSPACING",
+                               "启用 KSPACING 时不得同时存在 KPOINTS 文件（VASP 会静默忽略 KSPACING）"))
 
     poscar_text = (d / "POSCAR").read_text(encoding="utf-8", errors="replace")
     plines = poscar_text.splitlines()
@@ -323,6 +328,22 @@ def audit_input_set(input_dir: os.PathLike | str, contract: ProtocolContract,
                 out.append(make_finding("error", "INPUT_ISMEAR_MISMATCH", "INCAR ISMEAR 与契约不一致"))
         except (ValueError, IndexError):
             pass
+    if str(contract.scheme).lower().startswith("r2scan"):
+        mg = str(incar.get("METAGGA", "")).strip().upper()
+        if mg != "R2SCAN":
+            out.append(make_finding("error", "INPUT_METAGGA_MISSING", f"r2SCAN 方案须设置 METAGGA = R2SCAN，当前为 {mg!r}"))
+    if use_ks:
+        want_ks = contract.effective_kspacing(stage)
+        if "KSPACING" not in incar:
+            out.append(make_finding("error", "INPUT_KSPACING_MISSING", f"启用 KSPACING 模式但 INCAR 缺少 KSPACING={want_ks}"))
+        else:
+            try:
+                obs_ks = float(incar["KSPACING"].split()[0])
+                if want_ks is not None and abs(obs_ks - want_ks) > 1e-4:
+                    out.append(make_finding("error", "INPUT_KSPACING_MISMATCH",
+                                           f"INCAR KSPACING={obs_ks} 与契约 {want_ks} 不一致"))
+            except (ValueError, IndexError):
+                out.append(make_finding("error", "INPUT_INCAR_VALUE_INVALID", "INCAR KSPACING 无法解析"))
     if "NSW" in incar:
         try:
             nsw = int(float(incar["NSW"].split()[0]))

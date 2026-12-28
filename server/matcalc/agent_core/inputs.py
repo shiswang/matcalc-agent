@@ -122,6 +122,13 @@ def render_incar(contract: ProtocolContract, species_order: list[str], stage: st
         "ISMEAR": int(contract.ismear),
         "SIGMA": float(contract.sigma),
     })
+    if str(contract.scheme).lower().startswith("r2scan"):
+        d["METAGGA"] = "R2SCAN"
+        d["LASPH"] = ".TRUE."
+    eff_ks = contract.effective_kspacing(stage)
+    if eff_ks is not None:
+        d["KSPACING"] = round(float(eff_ks), 6)
+        d["KGAMMA"] = ".TRUE."
     if contract.ivdw is not None:
         d["IVDW"] = int(contract.ivdw)
 
@@ -152,23 +159,51 @@ def render_incar(contract: ProtocolContract, species_order: list[str], stage: st
 
 
 def render_kpoints(contract: ProtocolContract, poscar_text: str = "", stage: str = "relax") -> str:
-    """显式 Gamma 网格优先；AIMD 缺省 Gamma 1x1x1；否则按倒空间密度估算 Monkhorst-Pack 网格。"""
+    """生成 VASP KPOINTS 文本：
+    1. 显式 kpoints_grid -> Gamma 中心网格；
+    2. stage == 'aimd' -> Gamma 1x1x1；
+    3. 启用 KSPACING（如 MP r2SCAN）-> 返回空串（由 INCAR 的 KSPACING/KGAMMA 控制，不写 KPOINTS 文件）；
+    4. MP 模式（align_mp=True 或 kpoints_mode='mp'）-> 按 pymatgen/MP Kpoints.automatic_density_by_vol
+       （relax=64 / static=100 / dos=200 Å⁻³，六方/三方自动 Gamma）；
+    5. 其余 -> 按 kpoint_density 估算（六方晶系自动 Gamma，常规 Monkhorst-Pack）。
+    """
     if contract.kpoints_grid:
         g = [int(x) for x in contract.kpoints_grid]
         return f"Automatic Gamma k-mesh\n0\nGamma\n{g[0]} {g[1]} {g[2]}\n0 0 0\n"
     if stage == "aimd":
         return "Automatic Gamma k-mesh\n0\nGamma\n1 1 1\n0 0 0\n"
+    if contract.uses_kspacing(stage):
+        return ""
+    st = None
     try:
         from pymatgen.io.vasp import Poscar
-        lengths = Poscar.from_str(poscar_text).structure.lattice.abc
+        st = Poscar.from_str(poscar_text).structure
     except Exception:  # noqa: BLE001
-        lengths = None
-    if lengths:
+        st = None
+
+    if contract.uses_mp_kpoints():
+        if st is not None:
+            from pymatgen.io.vasp.inputs import Kpoints
+            rec_dens = contract.mp_density_for_stage(stage)
+            kpts = Kpoints.automatic_density_by_vol(st, rec_dens)
+            mesh = [max(1, int(x)) for x in kpts.kpts[0]]
+            style = "Gamma" if str(kpts.style).lower().startswith("g") else "Monkhorst-Pack"
+            return (
+                f"MP automatic_density_by_vol ({rec_dens:g} A^-3, stage={stage})\n"
+                f"0\n{style}\n{mesh[0]} {mesh[1]} {mesh[2]}\n0 0 0\n"
+            )
+        return f"MP fallback Gamma k-mesh (stage={stage})\n0\nGamma\n3 3 3\n0 0 0\n"
+
+    if st is not None:
+        lengths = st.lattice.abc
         density = float(contract.kpoint_density)
         grid = [max(1, int(math.ceil(2.0 * math.pi / (density * L)))) for L in lengths]
+        is_hex = abs(float(st.lattice.gamma) - 120.0) < 0.2 or abs(float(st.lattice.gamma) - 60.0) < 0.2
+        style = "Gamma" if is_hex else "Monkhorst-Pack"
     else:
         grid = [3, 3, 3]
-    return f"Automatic MP k-mesh\n0\nMonkhorst-Pack\n{grid[0]} {grid[1]} {grid[2]}\n0 0 0\n"
+        style = "Monkhorst-Pack"
+    return f"Automatic {'Gamma' if style == 'Gamma' else 'MP'} k-mesh\n0\n{style}\n{grid[0]} {grid[1]} {grid[2]}\n0 0 0\n"
 
 
 def node_needs_ld_library(node_cfg: dict[str, Any]) -> bool:

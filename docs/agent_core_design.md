@@ -412,3 +412,6 @@ python scripts/agent_core.py cleanup --project <P> --task <T> --mode vacuum --re
 2. **只读可复现归档包与数值接地双语 Methods（`bundle.py` + CLI `export-bundle`）**：
    - 对任意已完成 `run` 纯只读打包 `repro_bundle/`：`protocol_table.md` / `protocol_contract.json`（含反解 POTCAR TITEL 指纹）、`inputs_snapshot/<branch>/`（最终采纳 attempt 的 `INCAR`/`KPOINTS`/`POSCAR`/`CONTCAR`，**严格排除 `POTCAR`/`WAVECAR`/`CHGCAR` 以守住赝势版权与体积红线**）、`results/`（`summary.json`/`comparison.csv`/`report.md`/全部 PNG&TXT 图表）与 `bundle_manifest.json`（全文件 SHA256 清单）；
    - 确定性生成中英双语论文计算方法与结果摘要 `methods_zh.md` / `methods_en.md`，强制经 `check_numeric_grounding` 核验零未接地幻觉数字（`grounding_check.ok == true`）。
+3. **Materials Project 官方 POTCAR（GGA / r2SCAN 双表）与 KPOINTS / KSPACING 完整对齐**：
+   - `contract.py` 补齐 `MP_R2SCAN_POTCAR_MAP`（PBE PAW v54 差异项如 `W -> W_sv`），`potcar_for` / `validate` 按 `scheme` 自动路由；
+   - `align_mp=True`（或 `kpoints_mode="mp"`）且未显式指定 `kpoints_grid` 时：`GGA` 自动按 pymatgen/MP `Kpoints.automatic_density_by_vol` 分阶段生成网格（relax `64` / static & bader `100` / dos `200` Å⁻³，六方/三方自动 `Gamma`）；`r2SCAN` 自动在 `INCAR` 写入 `METAGGA = R2SCAN`、`LASPH = .TRUE.`、`KSPACING = 0.22`、`KGAMMA = .TRUE.` 且不生成冲突 `KPOINTS` 文件（由 `audit_input_set` 硬拦截共存在场），分子参考态则自动切回 `1×1×1` Gamma `KPOINTS`。
